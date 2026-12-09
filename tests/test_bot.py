@@ -195,9 +195,9 @@ def test_invalid_pids_and_clean():
     dirty = {"a": {"id": "t1", "qty": -3, "size": "M"}, "b": {"id": "nope", "qty": 2}, "c": {"id": "t2", "qty": 500, "size": "XL"},
              "d": {"id": "h1", "qty": True}, "e": "x", "f": {"id": "t3", "qty": 2, "size": "2XL"},
              "g": {"id": "t4", "qty": 1, "size": "S"}, "h": {"id": "t4", "qty": 1}, "i": {"id": "h1", "qty": 2, "size": "XL"}}
-    assert b.clean_cart(dirty) == {"t2:XL": {"id": "t2", "size": "XL", "qty": 20},
-                                   "t3:2XL": {"id": "t3", "size": "2XL", "qty": 2},
-                                   "h1": {"id": "h1", "size": "ONE SIZE", "qty": 2}}
+    assert b.clean_cart(dirty) == {"t2:XL": {"id": "t2", "size": "XL", "crop": False, "qty": 20},
+                                   "t3:2XL": {"id": "t3", "size": "2XL", "crop": False, "qty": 2},
+                                   "h1": {"id": "h1", "size": "ONE SIZE", "crop": False, "qty": 2}}
 
 @pytest.mark.asyncio
 async def test_bad_callbacks_do_not_crash(h):
@@ -696,3 +696,40 @@ async def test_failed_admin_delivery_is_retried_only_for_that_admin(h, monkeypat
     fail["on"] = False
     assert await b.notify_admin(h.bot, order) is True
     assert sent == [999, 1545303154] and b.load_orders()[0]["admin_notified"] is True
+
+
+# ---------- кроп ----------
+def test_crop_is_a_separate_cart_line_and_hat_cannot_be_cropped():
+    b.CARTS.clear()
+    assert b.add_to_cart(1, "t1", "L") and b.add_to_cart(1, "t1", "L", crop=True) and b.add_to_cart(1, "t1", "L", crop=True)
+    cart = b.get_cart(1)
+    assert cart["t1:L"]["qty"] == 1 and cart["t1:L:c"]["qty"] == 2 and cart["t1:L:c"]["crop"] is True
+    assert "L, кроп x2" in b.render_cart(cart) and "L x1" in b.render_cart(cart)
+    assert b.add_to_cart(1, "h1", crop=True) and "h1:c" not in b.get_cart(1) and b.get_cart(1)["h1"]["crop"] is False
+    assert b.change_qty(1, "t1:L:c", -1) and b.get_cart(1)["t1:L:c"]["qty"] == 1
+    assert b.parse_key("t1:L:x") is None and b.parse_key("h1:c") is None and b.parse_key("t1:L:c:c") is None
+    assert b.clean_cart(cart)["t1:L:c"]["crop"] is True
+
+@pytest.mark.asyncio
+async def test_size_button_asks_crop_then_adds_and_order_records_it(h):
+    await h.tap("size:t1:XL")
+    assert b.get_cart(h.uid) == {}                          # пока только вопрос
+    q = h.session.texts(h.uid)[-1]
+    assert "Кропнуть" in q and "XL" in q
+    await h.tap("addp:t1:XL:c")
+    await h.tap("addp:t1:XL")
+    assert set(b.get_cart(h.uid)) == {"t1:XL:c", "t1:XL"}
+    await h.tap("checkout")
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
+    assert "XL, кроп" in h.session.texts(h.uid)[-1]
+    await h.tap("confirm")
+    o = b.load_orders()[0]
+    assert sorted((i["size"], i["crop"]) for i in o["items"]) == [("XL", False), ("XL, кроп", True)]
+    assert o["total"] == 3000
+    assert "размер: XL, кроп" in h.session.texts(999)[0]
+
+@pytest.mark.asyncio
+async def test_bad_size_callbacks_do_not_crash(h):
+    for data in ["size:", "size:t1", "size:t1:S", "size:h1", "size:h1:ONE SIZE", "size:t1:XL:c", "addp:t1:XL:x"]:
+        await h.tap(data)
+    assert b.get_cart(h.uid) == {}

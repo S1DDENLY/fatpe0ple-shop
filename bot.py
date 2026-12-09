@@ -111,20 +111,34 @@ TSHIRT_SIZES = {
 def sizes_for(pid: str) -> list[str]:
     return list(TSHIRT_SIZES) if PRODUCTS[pid]["type"] == "tshirt" else [SIZE_LABEL]
 
-def item_key(pid: str, size: str) -> str:
-    """Ключ позиции в корзине: у шапки просто id, у футболки id:размер."""
-    return pid if size == SIZE_LABEL else f"{pid}:{size}"
+CROP_MARK = "c"       # суффикс ключа: футболка кроп (укороченная)
+CROP_LABEL = "кроп"
 
-def parse_key(key) -> tuple[str, str] | None:
-    """(id, размер) для верного ключа корзины, иначе None."""
+def item_key(pid: str, size: str, crop: bool = False) -> str:
+    """Ключ позиции в корзине: у шапки просто id, у футболки id:размер или id:размер:c (кроп)."""
+    base = pid if size == SIZE_LABEL else f"{pid}:{size}"
+    return f"{base}:{CROP_MARK}" if crop else base
+
+def parse_key(key) -> tuple[str, str, bool] | None:
+    """(id, размер, кроп) для верного ключа корзины, иначе None."""
     if not isinstance(key, str):
         return None
-    pid, sep, size = key.partition(":")
-    if not valid_pid(pid):
+    parts = key.split(":")
+    if not valid_pid(parts[0]) or len(parts) > 3:
         return None
-    if not sep:
-        return (pid, SIZE_LABEL) if sizes_for(pid) == [SIZE_LABEL] else None
-    return (pid, size) if size in sizes_for(pid) and size != SIZE_LABEL else None
+    pid = parts[0]
+    if len(parts) == 1:
+        return (pid, SIZE_LABEL, False) if sizes_for(pid) == [SIZE_LABEL] else None
+    size = parts[1]
+    if size not in sizes_for(pid) or size == SIZE_LABEL:
+        return None
+    if len(parts) == 3:
+        return (pid, size, True) if parts[2] == CROP_MARK else None
+    return (pid, size, False)
+
+def size_label(item: dict) -> str:
+    """Размер для показа: «XL» или «XL, кроп»."""
+    return f"{item['size']}, {CROP_LABEL}" if item.get("crop") else item["size"]
 
 def size_chart_text() -> str:
     rows = ["Размер   Ширина  Длина (см)"]
@@ -245,18 +259,19 @@ def valid_pid(pid) -> bool:
 def cart_total(cart: dict) -> int:
     return sum(PRODUCTS[i["id"]]["price"] * i["qty"] for i in cart.values())
 
-def add_to_cart(user_id: int, pid: str, size: str | None = None) -> bool:
+def add_to_cart(user_id: int, pid: str, size: str | None = None, crop: bool = False) -> bool:
     """Добавляет одну штуку. False, если товар или размер неверные, либо достигнут лимит."""
     if not valid_pid(pid):
         return False
     size = size or (SIZE_LABEL if sizes_for(pid) == [SIZE_LABEL] else None)
     if size is None or size not in sizes_for(pid):
         return False
-    key = item_key(pid, size)
+    crop = bool(crop) and PRODUCTS[pid]["type"] == "tshirt"
+    key = item_key(pid, size, crop)
     cart = get_cart(user_id)
     item = cart.get(key)
     if item is None:
-        cart[key] = {"id": pid, "size": size, "qty": 1}
+        cart[key] = {"id": pid, "size": size, "crop": crop, "qty": 1}
         return True
     if item["qty"] >= MAX_QTY:
         return False
@@ -291,9 +306,10 @@ def clean_cart(cart: dict) -> dict:
             if sizes_for(pid) != [SIZE_LABEL]:
                 continue  # у футболки без верного размера позицию не оформляем
             size = SIZE_LABEL
-        key = item_key(pid, size)
+        crop = item.get("crop") is True and PRODUCTS[pid]["type"] == "tshirt"
+        key = item_key(pid, size, crop)
         qty = min(qty + result[key]["qty"], MAX_QTY) if key in result else min(qty, MAX_QTY)
-        result[key] = {"id": pid, "size": size, "qty": qty}
+        result[key] = {"id": pid, "size": size, "crop": crop, "qty": qty}
     return result
 
 def render_cart(cart: dict) -> str:
@@ -302,7 +318,7 @@ def render_cart(cart: dict) -> str:
     lines = ["Корзина", ""]
     for item in cart.values():
         p = PRODUCTS[item["id"]]
-        lines.append(f"{html.escape(p['name'])}, {item['size']} x{item['qty']} — {p['price'] * item['qty']} руб.")
+        lines.append(f"{html.escape(p['name'])}, {size_label(item)} x{item['qty']} — {p['price'] * item['qty']} руб.")
     lines += ["", f"Итого: {cart_total(cart)} руб.", "Брелок в подарок — пока не закончатся."]
     return "\n".join(lines)
 
@@ -514,7 +530,7 @@ def product_kb(pid: str) -> InlineKeyboardMarkup:
     if sizes == [SIZE_LABEL]:
         rows = [[InlineKeyboardButton(text="Добавить в корзину", callback_data=f"addp:{pid}")]]
     else:
-        buttons = [InlineKeyboardButton(text=sz, callback_data=f"addp:{pid}:{sz}") for sz in sizes]
+        buttons = [InlineKeyboardButton(text=sz, callback_data=f"size:{pid}:{sz}") for sz in sizes]
         rows = [buttons[:3], buttons[3:]]
     rows.append([InlineKeyboardButton(text="Назад в каталог", callback_data="catalog")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -527,7 +543,7 @@ def cart_kb(cart: dict) -> InlineKeyboardMarkup:
         if len(label) > 24:
             label = label[:23] + "…"
         if item["size"] != SIZE_LABEL:
-            label += f" {item['size']}"
+            label += f" {size_label(item)}"
         rows.append([
             InlineKeyboardButton(text="−", callback_data=f"dec:{key}"),
             InlineKeyboardButton(text=f"{label} x{item['qty']}", callback_data="noop"),
@@ -641,6 +657,26 @@ async def show_product(cb: CallbackQuery):
     await send_product_photo(cb.bot, cb.from_user.id, pid)
     await cb.answer()
 
+@router.callback_query(F.data.startswith("size:"))
+async def choose_crop(cb: CallbackQuery):
+    """После выбора размера футболки спрашиваем: кроп или обычная."""
+    key = cb.data.split(":", 1)[1]
+    parsed = parse_key(key)
+    if parsed is None or parsed[1] == SIZE_LABEL or parsed[2]:
+        await cb.answer("Товар или размер не найден. Открой карточку товара ещё раз.", show_alert=True)
+        return
+    pid, size, _ = parsed
+    await answer_cb(
+        cb,
+        f"{html.escape(PRODUCTS[pid]['name'])}, размер {size}.\nКропнуть футболку (сделать укороченной) или оставить обычной?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Кропнуть", callback_data=f"addp:{pid}:{size}:{CROP_MARK}"),
+             InlineKeyboardButton(text="Обычная", callback_data=f"addp:{pid}:{size}")],
+            [InlineKeyboardButton(text="Назад в каталог", callback_data="catalog")],
+        ]),
+    )
+    await cb.answer()
+
 @router.callback_query(F.data.startswith("addp:"))
 async def add_product(cb: CallbackQuery):
     key = cb.data.split(":", 1)[1]
@@ -648,13 +684,13 @@ async def add_product(cb: CallbackQuery):
     if parsed is None:
         await cb.answer("Товар или размер не найден. Открой карточку товара ещё раз.", show_alert=True)
         return
-    pid, size = parsed
-    if not add_to_cart(cb.from_user.id, pid, size):
+    pid, size, crop = parsed
+    if not add_to_cart(cb.from_user.id, pid, size, crop):
         await cb.answer(f"Максимум {MAX_QTY} шт. одного товара", show_alert=True)
         return
     cart = get_cart(cb.from_user.id)
     await answer_cb(cb, 
-        f"{html.escape(PRODUCTS[pid]['name'])}, {size} — добавлено.\n\n{render_cart(cart)}",
+        f"{html.escape(PRODUCTS[pid]['name'])}, {size_label({'size': size, 'crop': crop})} — добавлено.\n\n{render_cart(cart)}",
         reply_markup=cart_kb(cart),
     )
     await cb.answer("Добавлено")
@@ -849,7 +885,7 @@ def format_order(lines: list[str], total: int, data: dict) -> str:
 def build_order_text(data: dict, cart: dict) -> str:
     """Текст заказа из корзины. Цены берутся только из каталога."""
     lines = [
-        f"{html.escape(PRODUCTS[i['id']]['name'])}, размер: {i['size']}, {i['qty']} шт. — "
+        f"{html.escape(PRODUCTS[i['id']]['name'])}, размер: {size_label(i)}, {i['qty']} шт. — "
         f"{PRODUCTS[i['id']]['price'] * i['qty']} руб."
         for i in cart.values()
     ]
@@ -958,7 +994,7 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
                 "user_id": uid,
                 "username": cb.from_user.username,
                 "items": [
-                    {"id": i["id"], "name": PRODUCTS[i["id"]]["name"], "size": i["size"],
+                    {"id": i["id"], "name": PRODUCTS[i["id"]]["name"], "size": size_label(i), "crop": i["crop"],
                      "qty": i["qty"], "price": PRODUCTS[i["id"]]["price"]}
                     for i in cart.values()
                 ],
