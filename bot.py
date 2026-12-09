@@ -259,7 +259,8 @@ PICKUP_LABEL = "Самовывоз"
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 VOWELS = set("аеиоуыэюяaeiouy")
 KEYBOARD_MASH = ("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю", "qwertyuiop", "asdfghjkl", "zxcvbnm")
-PLACEHOLDER_NAMES = {"тест", "test", "имя", "name", "ыыы", "xxx", "нет", "аноним", "anonymous"}
+PLACEHOLDER_NAMES = {"тест", "тестов", "тестовый", "test", "testov", "имя", "фамилия", "отчество", "name", "surname",
+                     "firstname", "lastname", "фио", "fio", "ыыы", "xxx", "нет", "аноним", "anonymous", "unknown", "никто"}
 # Основы грубой брани. Для кириллицы ищем внутри слова, для латиницы — только в начале слова.
 PROFANITY_CYR = ("хуй", "хуе", "хуя", "хуи", "пизд", "бляд", "блят", "мудак", "мудил", "пидор", "пидар",
                  "пидр", "гандон", "залуп", "шлюх", "сучар", "долбоеб", "уебан", "уебок")
@@ -295,25 +296,48 @@ def has_profanity(text: str) -> bool:
             return True
     return False
 
+# Окончания настоящих фамилий и отчеств. Они ослабляют подозрения (Мкртчян, Хвостов), но не отменяют их.
+SURNAME_SUFFIX_RE = re.compile(r"(?:ов|ова|ев|ева|ин|ина|ын|ына|ский|ская|цкий|цкая|енко|ук|юк|чук|ян|янц|дзе|швили|вич|ич)$")
+# Основы брани для поиска «почти совпадений» (ридор ~ пидор, шлбха ~ шлюха).
+NEAR_PROFANITY = ("пидор", "пидар", "шлюха", "блядь", "блять", "мудак", "гандон", "залупа", "пизда", "мразь")
+
+def _edit_distance_le1(a: str, b: str) -> bool:
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
+
+def near_profanity(w: str) -> bool:
+    """Слово отличается от грубого не больше чем одной буквой, но не совпадает с ним: так маскируют брань."""
+    return len(w) >= 5 and w not in NEAR_PROFANITY and any(_edit_distance_le1(w, p) for p in NEAR_PROFANITY)
+
 def _word_flags(w: str) -> int:
     """Признаки слова, не похожего на имя. Каждый по отдельности встречается у настоящих имён."""
     flags = 0
-    if re.search(r"[жшчщ][ыяю]", w):          # «жы», «шя»: так по-русски не пишут
+    if re.search(r"[жшчщ][ыяю]", re.sub(r"янц?$", "", w)):   # «жы», «шя»: так по-русски не пишут (кроме армянского «-чян»)
         flags += 1
-    if len(w) >= 6 and sum(c in VOWELS for c in w) / len(w) < 0.3:
+    if len(w) >= 5 and sum(c in VOWELS for c in w) / len(w) < 0.3:
         flags += 1                            # слишком мало гласных
     if re.search(r"(?:жж|шш|чч|щщ|цц|хх|йй)$", w):
         flags += 1                            # «…жж» на конце
     if re.search(r"^[ьъы]|[аеиоуыэюяё][ьъ]", w):
         flags += 1
-    if re.search(r"[бвгджзйклмнпрстфхцчшщ]{5,}", w):
-        flags += 1                            # пять согласных подряд
+    if len(w) >= 4 and sum(c in VOWELS for c in w) / len(w) >= 0.8:
+        flags += 1                            # почти одни гласные
+    if re.search(r"[бвгджзйклмнпрстфхцчшщ]{4,}", w):
+        flags += 1                            # четыре согласных подряд: «шлбх»
+    if flags and SURNAME_SUFFIX_RE.search(w):
+        flags -= 1                            # похоже на настоящее окончание фамилии
     return flags
 
 def _name_problem(name: str) -> str | None:
     words = re.split(r"[ \-'’]", name)
     if has_profanity(name):
         return "profanity"
+    if sum(near_profanity(_norm_word(w)) for w in words) >= 2:
+        return "gibberish"            # «ридор шлбха»: оба слова — искажённая брань
     for raw in words:
         w = _norm_word(raw)
         if re.search("[а-я]", w) and re.search("[a-z]", w):
@@ -322,12 +346,16 @@ def _name_problem(name: str) -> str | None:
             return "gibberish"        # «аааа»
         if len(w) >= 4 and not VOWELS & set(w):
             return "gibberish"        # «Ктрнгк»
+        if len(w) >= 3 and set(w) <= VOWELS:
+            return "gibberish"        # «ауыа»: одни гласные
+        if len(w) >= 4 and any(w in row for row in KEYBOARD_MASH):
+            return "gibberish"        # «asdf», «qwer»: слово целиком — ряд клавиатуры
         if _word_flags(w) >= 2:
             return "gibberish"        # «шлюжыжж»: сразу несколько признаков
         for row in KEYBOARD_MASH:
             if any(w[i:i + 5] in row for i in range(len(w) - 4)):
                 return "gibberish"    # «йцукен», «qwerty»
-    if _norm_word(name) in PLACEHOLDER_NAMES or all(_norm_word(w) in PLACEHOLDER_NAMES for w in words):
+    if any(_norm_word(w) in PLACEHOLDER_NAMES for w in words):
         return "gibberish"
     return None
 
@@ -345,7 +373,7 @@ def validate_name(raw) -> tuple[str | None, str | None]:
     if problem == "profanity":
         return None, "Пожалуйста, напиши настоящее имя и фамилию без грубых слов."
     if problem:
-        return None, "Не похоже на настоящее имя. Напиши имя и фамилию так, как они указаны в паспорте, например: Иван Петров."
+        return None, "Не похоже на настоящее имя. Напиши имя и фамилию полностью, как в паспорте, например: Иван Петров."
     return name, None
 
 PHONE_HINT = "Например: +7 912 345-67-89 или 8 912 345-67-89. Для другой страны начни с + и кода страны."

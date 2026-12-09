@@ -640,3 +640,68 @@ async def test_total_recalculated_from_catalog_after_correction(h):
     assert "Итого: 4250" in h.session.texts(h.uid)[-1]
     await h.tap("confirm")
     assert b.load_orders()[0]["total"] == 4250
+
+
+# ---------- регрессия: «ридор шлбха» ----------
+LEGIT_NAMES = """Иван Иванов|Анна-Мария Петрова|Мкртчян Арам|Мкртчян Ашот Гургенович|Хвостов Христов|Вздорнов Пётр|Мстиславский Всеволод|Всеволод Мстиславович|Христофор Колумбов|Штольц Андрей|Шварц Евгений|Шпаковский Дмитрий|Стрельцов Эдуард|Дзержинский Феликс|Здоровцев Сергей|Цветков Артём|Крючков Николай|Скворцов Глеб|Плющев Антон|Ткаченко Оксана|Твардовский Александр|Тхоржевский Игорь|Мхитарян Генрих|Саркисян Левон|Погосян Анаит|Багратуни Тигран|Гвоздев Сергей|Прохоров Максим|Хрущёв Никита|Гречко Андрей|Чжан Вэй|Ким Ен Ир|Нгуен Тхи|Мамедов Рамиль|Алиев Эльчин|Хабибуллин Тимур|Шамсутдинов Рамиль|Исмагилов Булат|Гаджиев Гаджи|Кобзон Иосиф|Жвачкин Пётр|Борщев Андрей|Бродский Иосиф|Тютчев Фёдор|Лермонтов Михаил|Достоевский Фёдор|Пушкин Александр|Гоголь-Яновский Николай|Мамин-Сибиряк Дмитрий|Салтыков-Щедрин Михаил|Римский-Корсаков Николай|Петров-Водкин Кузьма|Ли Ян|Ян Ли|Иван Шпак|Тарас Шевченко|Лесь Курбас|Ольга Сухомлинская|Мария Склодовская|Юлия Вознесенская|Фёдор Сумкин|Ксения Собчак|Игнат Вскрытов|Ростислав Хлебников|Альберт Вахитов|Эльвира Нургалиева|Дмитрий Ковшов|Евгений Шляпников|Лев Толстой|Лидор Коэн|Pierre Dubois|Jean-Luc Picard|Krzysztof Szczepański|Zoë Müller|José García|Hans Schmidt|Smith John|Wojciech Przybylski|Björn Ström|Nguyen Van|Tran Thi|Mkrtchyan Aram|Hvostov Ivan|Strzelecki Piotr|Schwarzenegger Arnold|Ng Wei|Wu Xi|Zhang Wei|Нурсултан Назарбаев|Жылкыбай Нурпеисов|Чингиз Айтматов|Шота Руставели|Гиви Мгеладзе|Нодар Хурцилава|Заза Гвишиани|Мариам Цхвирава|Дарья Кузнецова|Алёна Смирнова|Владимир Путин|Егор Летов|Алла Пугачёва""".split("|")
+GIBBERISH_NAMES = """ридор шлбха|шлюжыжж Иванов|Ывапр Пролдж|Фывап Ячсми|Кщшг Нгшщ|Asdf Qwer|Xzzzx Qqqq|Пшлжх Брвтк|рпидор шлбха|пидор шлюха|пидорас Иванов|Иван Хуев|Шлбха Иванов|Блбха Ивана|ауыа ыаыва|ррррр ррррр|Ыыыы Ыыыы|Тест Тестов|test test|Имя Фамилия|Иван Иван1|Мудак Мудаков|шлюха пидор|мррр Кдлбх""".split("|")
+
+def test_second_real_world_failed_order_fields():
+    assert b.validate_name("ридор шлбха")[1] is not None
+    assert "имя и фамилию полностью" in b.validate_name("ридор шлбха")[1]
+    assert b.validate_name("Иван Иванов")[1] is None
+    assert b.validate_name("Анна-Мария Петрова")[1] is None
+    assert b.validate_phone("+79697226205") == ("+79697226205", None)
+    assert b.validate_address("Самовывоз") == ("Самовывоз", None)
+    for dash in ("—", "-", "нет", "Нет", "", "  "):
+        assert b.validate_comment(dash) == ("", None), dash
+
+@pytest.mark.parametrize("v", LEGIT_NAMES)
+def test_many_legitimate_names_are_not_rejected(v):
+    assert b.validate_name(v)[1] is None, v
+
+@pytest.mark.parametrize("v", GIBBERISH_NAMES)
+def test_gibberish_and_disguised_insult_names_are_rejected(v):
+    assert b.validate_name(v)[1] is not None, v
+
+def test_one_near_profane_word_is_not_enough_to_reject():
+    assert b.validate_name("Лидор Коэн")[1] is None          # настоящее имя, одна буква от грубого слова
+    assert b.validate_name("ридор шлбха")[1] is not None      # оба слова — искажённая брань
+
+def test_armenian_and_consonant_heavy_surnames_pass():
+    for n in ("Мкртчян Арам", "Хвостов Христов", "Вздорнов Пётр", "Мстиславский Всеволод"):
+        assert b.validate_name(n)[1] is None, n
+
+@pytest.mark.asyncio
+async def test_rejected_name_returns_to_name_and_keeps_everything_else(h):
+    from aiogram.fsm.storage.base import StorageKey
+    await fill(h)                                               # итог показан, всё валидно
+    key = StorageKey(h.bot.id, h.uid, h.uid)
+    await h.dp.storage.update_data(key, {"name": "ридор шлбха"})
+    await h.tap("confirm")
+    assert b.load_orders() == []
+    assert await current_state(h) == "OrderForm:name"
+    data = await h.dp.storage.get_data(key)
+    assert data["phone"] == "+79697226105" and data["address"] == "Самовывоз" and data["comment"] == ""
+    assert b.get_cart(h.uid)["t1"]["qty"] == 2 and b.get_cart(h.uid)["h1"]["qty"] == 1
+    assert "полностью" in h.session.texts(h.uid)[-1]
+    await h.say("ридор шлбха")                                  # повторная попытка с тем же вводом
+    assert await current_state(h) == "OrderForm:name" and b.load_orders() == []
+    await h.say("Иван Иванов")
+    assert await current_state(h) == "OrderForm:confirm"
+    assert "Иван Иванов" in h.session.texts(h.uid)[-1] and "Итого: 4250" in h.session.texts(h.uid)[-1]
+    assert b.load_orders() == []
+    await h.tap("confirm")
+    assert len(b.load_orders()) == 1 and b.load_orders()[0]["name"] == "Иван Иванов"
+
+@pytest.mark.asyncio
+async def test_exact_second_failed_order_typed_through_the_bot(h):
+    await start_checkout(h)
+    await h.say("ридор шлбха")
+    assert await current_state(h) == "OrderForm:name"
+    await h.say("Иван Иванов"); await h.say("+7 (969) 722-62-05"); await h.say("Самовывоз"); await h.say("—")
+    summary = h.session.texts(h.uid)[-1]
+    assert "+79697226205" in summary and "Самовывоз" in summary and "Комментарий: —" in summary
+    await h.tap("confirm")
+    o = b.load_orders()[0]
+    assert o["phone"] == "+79697226205" and o["comment"] == "" and o["total"] == 4250
