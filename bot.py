@@ -4,31 +4,70 @@ import json
 import logging
 import os
 import re
+import shutil
+import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
+import phonenumbers
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError,
+    TelegramNetworkError, TelegramRetryAfter,
+)
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup,
     KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 from aiogram.types.input_file import FSInputFile
 
+try:  # на Windows модуля нет — блокировка экземпляра там отключена
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+try:
+    ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+except ValueError:
+    ADMIN_ID = 0
+    _ADMIN_ID_INVALID = True
+else:
+    _ADMIN_ID_INVALID = False
 
 BASE_DIR = Path(__file__).resolve().parent
 IMAGES_DIR = BASE_DIR / "images"
-ORDERS_FILE = BASE_DIR / "orders.json"
+# Заказы лежат на Railway Volume, если он подключён (Railway задаёт RAILWAY_VOLUME_MOUNT_PATH),
+# иначе — рядом с bot.py (временный диск: теряется при каждом деплое).
+DATA_DIR = Path(os.getenv("DATA_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or BASE_DIR)
+ORDERS_FILE = DATA_DIR / "orders.json"
+LEGACY_ORDERS_FILE = BASE_DIR / "orders.json"
+HAS_PERSISTENT_STORAGE = DATA_DIR != BASE_DIR
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
+
+class RedactingFormatter(logging.Formatter):
+    """Вырезает токен бота и ADMIN_ID из любых строк лога, включая трейсбеки."""
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        text = TOKEN_RE.sub("[token]", text)
+        if BOT_TOKEN:
+            text = text.replace(BOT_TOKEN, "[token]")
+        if ADMIN_ID and len(str(ADMIN_ID)) >= 6:
+            text = text.replace(str(ADMIN_ID), "[admin]")
+        return text
+
+_handler = logging.StreamHandler()
+_handler.setFormatter(RedactingFormatter("%(asctime)s | %(levelname)s | %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_handler], force=True)
 log = logging.getLogger("fatpeople")
 
 CUSTOM_EMOJI: dict[str, str] = {}
@@ -53,25 +92,104 @@ PID_RE = re.compile(r"^[a-z][0-9]{1,3}$")
 CARTS: dict[int, dict] = {}
 PROCESSING: set[int] = set()  # пользователи, чей заказ сейчас оформляется
 
-def load_orders() -> list:
+class StorageError(Exception):
+    """Файл заказов нельзя прочитать или записать. Заказы при этом не перезаписываются."""
+
+_ORDERS_LOCK = threading.Lock()
+
+def _read_orders_unlocked() -> list:
     if not ORDERS_FILE.exists():
         return []
     try:
         with ORDERS_FILE.open("r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError):
-        log.exception("Не удалось прочитать orders.json")
-        return []
+    except (OSError, json.JSONDecodeError) as e:
+        # Битый файл не затираем: сохраняем копию и отказываем в записи, пока его не починят.
+        try:
+            shutil.copy2(ORDERS_FILE, ORDERS_FILE.with_name(f"orders.corrupt-{int(time.time())}.json"))
+        except OSError:
+            pass
+        raise StorageError("orders.json не читается") from e
+    if not isinstance(data, list):
+        raise StorageError("orders.json имеет неверный формат")
+    return data
 
-def save_order(order: dict) -> None:
-    orders = load_orders()
-    orders.append(order)
-    with ORDERS_FILE.open("w", encoding="utf-8") as f:
-        json.dump(orders, f, ensure_ascii=False, indent=2)
+def _write_orders_unlocked(orders: list) -> None:
+    """Атомарная запись: временный файл, fsync, затем замена. Прошлая версия остаётся в orders.json.bak."""
+    tmp = ORDERS_FILE.with_name(ORDERS_FILE.name + ".tmp")
+    try:
+        ORDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if ORDERS_FILE.exists():
+            shutil.copy2(ORDERS_FILE, ORDERS_FILE.with_name(ORDERS_FILE.name + ".bak"))
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(orders, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ORDERS_FILE)
+    except OSError as e:
+        raise StorageError("не удалось записать orders.json") from e
 
-def next_order_number() -> str:
-    return f"{len(load_orders()) + 1:04d}"
+def load_orders() -> list:
+    with _ORDERS_LOCK:
+        return _read_orders_unlocked()
+
+def add_order(fields: dict) -> dict:
+    """Выдаёт следующий номер и сохраняет заказ одной операцией под блокировкой."""
+    with _ORDERS_LOCK:
+        orders = _read_orders_unlocked()
+        numbers = [int(o["id"]) for o in orders if str(o.get("id", "")).isdigit()]
+        order = {"id": f"{max(numbers, default=0) + 1:04d}", **fields}
+        orders.append(order)
+        _write_orders_unlocked(orders)
+        return order
+
+def update_order(order_id: str, **changes) -> None:
+    with _ORDERS_LOCK:
+        orders = _read_orders_unlocked()
+        for o in orders:
+            if o.get("id") == order_id:
+                o.update(changes)
+                _write_orders_unlocked(orders)
+                return
+
+def migrate_legacy_orders() -> None:
+    """Если подключён том, а старые заказы остались рядом с bot.py — копируем их. Ничего не перезаписываем."""
+    if HAS_PERSISTENT_STORAGE and LEGACY_ORDERS_FILE.exists() and not ORDERS_FILE.exists():
+        try:
+            ORDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(LEGACY_ORDERS_FILE, ORDERS_FILE)
+            log.info("Старые заказы скопированы на постоянный том")
+        except OSError:
+            log.exception("Не удалось скопировать старые заказы на том")
+
+_instance_lock_file = None
+
+def acquire_instance_lock(timeout: int = 60) -> None:
+    """Не даёт запустить второй polling-процесс с тем же хранилищем."""
+    global _instance_lock_file
+    if fcntl is None:
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(DATA_DIR / ".bot.lock", "a+")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _instance_lock_file = f
+            return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise SystemExit("Уже запущен другой экземпляр бота с этим хранилищем.")
+            time.sleep(2)
+
+def validate_catalog() -> None:
+    for pid, p in PRODUCTS.items():
+        if not PID_RE.match(pid):
+            raise SystemExit(f"Неверный ID товара: {pid!r}")
+        if not isinstance(p.get("price"), int) or isinstance(p["price"], bool) or p["price"] <= 0:
+            raise SystemExit(f"Неверная цена у товара {pid}")
+        if not (IMAGES_DIR / p["photo"]).is_file():
+            log.error("Не найдена фотография товара %s: images/%s", pid, p["photo"])
 
 def get_cart(user_id: int) -> dict:
     return CARTS.setdefault(user_id, {})
@@ -133,41 +251,121 @@ def render_cart(cart: dict) -> str:
     return "\n".join(lines)
 
 # ---------- Проверка данных заказа ----------
-NAME_RE = re.compile(r"^[^\W\d_]+(?:[ \-][^\W\d_]+)*$")
+NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё]+(?:[ \-'’][A-Za-zА-Яа-яЁё]+)*$")
 PHONE_RE = re.compile(r"^\+?[\d\s()\-]+$")
-PICKUP_RE = re.compile(r"самовывоз|pickup", re.IGNORECASE)
+PICKUP_WORDS = {"самовывоз", "pickup"}
+PICKUP_LABEL = "Самовывоз"
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+VOWELS = set("аеиоуыэюяaeiouy")
+KEYBOARD_MASH = ("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю", "qwertyuiop", "asdfghjkl", "zxcvbnm")
+PLACEHOLDER_NAMES = {"тест", "test", "имя", "name", "ыыы", "xxx", "нет", "аноним", "anonymous"}
+# Основы грубой брани. Для кириллицы ищем внутри слова, для латиницы — только в начале слова.
+PROFANITY_CYR = ("хуй", "хуе", "хуя", "хуи", "пизд", "бляд", "блят", "ебан", "ебат", "ебал", "ебуч",
+                 "ебну", "мудак", "мудил", "пидор", "пидар", "пидр", "гандон", "залуп", "шлюх", "сучар")
+PROFANITY_START = ("сука", "сучка", "fuck", "shit", "bitch", "cunt", "asshole", "nigger", "faggot")
+
+def _norm_word(w: str) -> str:
+    return w.lower().replace("ё", "е")
+
+def _name_problem(name: str) -> str | None:
+    words = re.split(r"[ \-'’]", name)
+    # «х у й» через пробелы: склеиваем серии одиночных букв
+    glued = re.findall(r"(?:^|(?<=[ \-]))(?:[^\W\d_](?:[ \-]|$)){3,}", name + " ")
+    candidates = [_norm_word(w) for w in words] + [_norm_word(re.sub(r"[ \-]", "", g)) for g in glued]
+    for w in candidates:
+        if any(stem in w for stem in PROFANITY_CYR) or w.startswith(PROFANITY_START):
+            return "profanity"
+    for raw in words:
+        w = _norm_word(raw)
+        if re.search("[а-я]", w) and re.search("[a-z]", w):
+            return "mixed"            # «Иvан»: кириллица и латиница в одном слове
+        if re.search(r"(.)\1\1", w):
+            return "gibberish"        # «аааа»
+        if len(w) >= 4 and not VOWELS & set(w):
+            return "gibberish"        # «Ктрнгк»
+        for row in KEYBOARD_MASH:
+            if any(w[i:i + 5] in row for i in range(len(w) - 4)):
+                return "gibberish"    # «йцукен», «qwerty»
+    if _norm_word(name) in PLACEHOLDER_NAMES or all(_norm_word(w) in PLACEHOLDER_NAMES for w in words):
+        return "gibberish"
+    return None
 
 def validate_name(raw) -> tuple[str | None, str | None]:
     if not isinstance(raw, str):
-        return None, "Имя нужно написать текстом (без стикеров, фото и голосовых). Напиши имя ещё раз."
+        return None, "Имя нужно написать текстом (без стикеров, фото и голосовых). Напиши имя и фамилию ещё раз."
     name = re.sub(r"\s+", " ", raw).strip()
     if not 2 <= len(name) <= 60:
-        return None, "Имя должно быть от 2 до 60 символов. Напиши ещё раз."
+        return None, "Имя должно быть от 2 до 60 символов. Напиши имя и фамилию ещё раз."
     if not NAME_RE.match(name):
-        return None, "В имени можно использовать только буквы, пробелы и дефисы. Напиши ещё раз."
+        return None, "В имени можно использовать только русские и латинские буквы, пробелы, дефисы и апостроф. Напиши ещё раз."
+    problem = _name_problem(name)
+    if problem == "profanity":
+        return None, "Пожалуйста, напиши настоящее имя без грубых слов."
+    if problem:
+        return None, "Не похоже на имя. Напиши имя и фамилию так, как их указывают в посылке."
     return name, None
 
-def validate_phone(raw) -> tuple[str | None, str | None]:
+PHONE_HINT = "Например: +7 912 345-67-89 или 8 912 345-67-89. Для другой страны начни с + и кода страны."
+
+def validate_phone(raw, from_contact: bool = False) -> tuple[str | None, str | None]:
+    """Возвращает номер в формате E.164 (+79123456789) или ошибку."""
     if not isinstance(raw, str):
-        return None, "Отправь номер текстом или кнопкой «Отправить мой номер». Например: +7 900 000-00-00"
-    phone = raw.strip()
-    digits = re.sub(r"\D", "", phone)
-    if not PHONE_RE.match(phone) or "+" in phone[1:] or not 10 <= len(digits) <= 15:
-        return None, "Номер должен содержать от 10 до 15 цифр (можно + пробелы, скобки и дефисы). Например: +7 900 000-00-00"
-    return phone, None
+        return None, f"Отправь номер текстом или кнопкой «Отправить мой номер». {PHONE_HINT}"
+    text = raw.strip()
+    digits = re.sub(r"\D", "", text)
+    if not text or not PHONE_RE.match(text) or "+" in text[1:] or not 10 <= len(digits) <= 15:
+        return None, f"Не получилось распознать номер. Используй только цифры, +, пробелы, скобки и дефисы. {PHONE_HINT}"
+    try:
+        if from_contact or text.startswith("+"):
+            number = phonenumbers.parse("+" + digits, None)
+        elif len(digits) == 11 and digits[0] in "78":
+            number = phonenumbers.parse(digits, "RU")
+        elif len(digits) == 10:
+            number = phonenumbers.parse(digits, "RU")
+        else:
+            return None, f"Номер не из России нужно писать с + и кодом страны. {PHONE_HINT}"
+    except phonenumbers.NumberParseException:
+        return None, f"Не получилось распознать номер. {PHONE_HINT}"
+    if not phonenumbers.is_valid_number(number):
+        return None, f"Такого номера не существует. {PHONE_HINT}"
+    return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164), None
+
+ADDRESS_SERVICE_WORDS = {
+    "г", "город", "ул", "улица", "д", "дом", "кв", "квартира", "оф", "офис", "пр", "просп", "проспект",
+    "пер", "переулок", "б", "бульвар", "наб", "набережная", "ш", "шоссе", "стр", "строение", "корп",
+    "корпус", "к", "п", "пос", "пгт", "с", "обл", "область", "респ", "республика", "край", "район", "р",
+    "мкр", "микрорайон", "пл", "площадь", "этаж", "эт", "подъезд", "под", "тел", "street", "st", "str",
+    "ave", "avenue", "road", "rd", "apt", "apartment", "house", "building", "bldg", "unit", "city",
+    "flat", "floor", "entrance",
+}
+NOT_HOUSE_PREFIX = {"кв", "квартира", "оф", "офис", "этаж", "эт", "подъезд", "под", "apt", "apartment",
+                    "flat", "unit", "floor", "entrance", "тел"}
 
 def validate_address(raw) -> tuple[str | None, str | None]:
+    """Нужны населённый пункт, улица и номер дома. Самовывоз — только отдельным вариантом."""
+    hint = "Напиши город, улицу и номер дома (квартиру — если есть). Например: Москва, Тверская, 7, кв. 10. Или нажми «Самовывоз»."
     if not isinstance(raw, str):
-        return None, "Адрес нужно написать текстом. Город, улица, дом — или «самовывоз»."
+        return None, f"Адрес нужно написать текстом. {hint}"
     address = re.sub(r"\s+", " ", CTRL_RE.sub("", raw)).strip()
-    if PICKUP_RE.search(address) and len(address) <= 200:
-        return address, None
+    if address.lower().strip(" .!") in PICKUP_WORDS:
+        return PICKUP_LABEL, None
     if not 5 <= len(address) <= 200:
-        return None, "Адрес должен быть от 5 до 200 символов. Напиши город, улицу и дом — или «самовывоз»."
-    alnum = re.sub(r"[\W_]", "", address)
-    if (not re.search(r"[^\W\d_]", address)) or len(alnum) < 4 or len(set(alnum.lower())) < 3:
-        return None, "Не похоже на адрес. Напиши город, улицу и дом — или «самовывоз»."
+        return None, f"Адрес должен быть от 5 до 200 символов. {hint}"
+    lower = address.lower().replace("ё", "е")
+    if re.search(r"(.)\1\1", lower):
+        return None, f"Не похоже на адрес. {hint}"
+    words = re.findall(r"[^\W\d_]+(?:[-'][^\W\d_]+)*", lower)
+    place_words = {w for w in words if len(w) >= 2 and w not in ADDRESS_SERVICE_WORDS}
+    if len(place_words) < 2:
+        return None, f"В адресе должны быть и населённый пункт, и улица. {hint}"
+    has_house = False
+    for m in re.finditer(r"\d+[а-яa-z]?(?:/\d+)?", lower):
+        prev = re.search(r"([^\W\d_]+)\.?\s*№?\s*$", lower[:m.start()])
+        if not (prev and prev.group(1) in NOT_HOUSE_PREFIX):
+            has_house = True
+            break
+    if not has_house:
+        return None, f"В адресе не хватает номера дома. {hint}"
     return address, None
 
 def validate_comment(raw) -> tuple[str | None, str | None]:
@@ -190,6 +388,9 @@ def validate_order_data(data: dict) -> tuple[dict | None, str | None]:
             return None, field
         clean[field] = value
     return clean, None
+
+def cart_fingerprint(cart: dict) -> str:
+    return ",".join(f"{pid}:{cart[pid]['qty']}" for pid in sorted(cart))
 
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -248,6 +449,10 @@ async def send_product_photo(bot: Bot, chat_id: int, pid: str) -> None:
     caption = f"{product['name']}\n\nЦена: {product['price']} руб.\nРазмер: {SIZE_LABEL}"
     await bot.send_photo(chat_id, FSInputFile(photo_path), caption=html.escape(caption), reply_markup=product_kb(pid))
 
+async def answer_cb(cb: CallbackQuery, text: str, **kwargs) -> None:
+    """Отвечает пользователю в личку, даже если исходное сообщение недоступно."""
+    await cb.bot.send_message(cb.from_user.id, text, **kwargs)
+
 async def safe_edit(message: Message, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
     try:
         await message.edit_text(text, reply_markup=kb)
@@ -262,6 +467,7 @@ class OrderForm(StatesGroup):
     confirm = State()
 
 router = Router()
+router.message.filter(F.chat.type == "private")  # бот работает только в личных сообщениях
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
@@ -297,12 +503,12 @@ async def cmd_cart(message: Message):
 
 @router.callback_query(F.data == "catalog")
 async def show_catalog(cb: CallbackQuery):
-    await cb.message.answer("КОЛЛЕКЦИЯ «КОНЕЦ»\n\nВыбери позицию:", reply_markup=catalog_kb())
+    await answer_cb(cb, "КОЛЛЕКЦИЯ «КОНЕЦ»\n\nВыбери позицию:", reply_markup=catalog_kb())
     await cb.answer()
 
 @router.callback_query(F.data == "delivery")
 async def show_delivery(cb: CallbackQuery):
-    await cb.message.answer(
+    await answer_cb(cb, 
         "Доставка и оплата\n\nДоставка по России: Почта, СДЭК или курьер по договорённости.\n"
         "Самовывоз — укажи в комментарии к заказу.\n"
         "Оплата после подтверждения заказа, переводом на карту.\n"
@@ -333,7 +539,7 @@ async def add_product(cb: CallbackQuery):
         await cb.answer(f"Максимум {MAX_QTY} шт. одного товара", show_alert=True)
         return
     cart = get_cart(cb.from_user.id)
-    await cb.message.answer(
+    await answer_cb(cb, 
         f"{html.escape(PRODUCTS[pid]['name'])}, {SIZE_LABEL} — добавлено.\n\n{render_cart(cart)}",
         reply_markup=cart_kb(cart),
     )
@@ -342,7 +548,7 @@ async def add_product(cb: CallbackQuery):
 @router.callback_query(F.data == "cart")
 async def show_cart(cb: CallbackQuery):
     cart = get_cart(cb.from_user.id)
-    await cb.message.answer(render_cart(cart), reply_markup=cart_kb(cart))
+    await answer_cb(cb, render_cart(cart), reply_markup=cart_kb(cart))
     await cb.answer()
 
 @router.callback_query(F.data == "noop")
@@ -356,7 +562,7 @@ async def cart_inc(cb: CallbackQuery):
     if not change_qty(cb.from_user.id, pid, +1):
         await cb.answer(f"Максимум {MAX_QTY} шт. одного товара", show_alert=True)
         return
-    await cb.message.answer(render_cart(cart), reply_markup=cart_kb(cart))
+    await answer_cb(cb, render_cart(cart), reply_markup=cart_kb(cart))
     await cb.answer()
 
 @router.callback_query(F.data.startswith("dec:"))
@@ -366,7 +572,7 @@ async def cart_dec(cb: CallbackQuery):
     if not change_qty(cb.from_user.id, pid, -1):
         await cb.answer("Этой позиции уже нет в корзине", show_alert=True)
         return
-    await cb.message.answer(render_cart(cart), reply_markup=cart_kb(cart))
+    await answer_cb(cb, render_cart(cart), reply_markup=cart_kb(cart))
     await cb.answer()
 
 @router.callback_query(F.data.startswith("del:"))
@@ -377,13 +583,13 @@ async def cart_del(cb: CallbackQuery):
         await cb.answer("Этой позиции уже нет в корзине", show_alert=True)
         return
     del cart[pid]
-    await cb.message.answer(render_cart(cart), reply_markup=cart_kb(cart))
+    await answer_cb(cb, render_cart(cart), reply_markup=cart_kb(cart))
     await cb.answer("Удалено")
 
 @router.callback_query(F.data == "clear")
 async def cart_clear(cb: CallbackQuery):
     CARTS[cb.from_user.id] = {}
-    await cb.message.answer("Корзина очищена.", reply_markup=cart_kb({}))
+    await answer_cb(cb, "Корзина очищена.", reply_markup=cart_kb({}))
     await cb.answer("Готово")
 
 @router.callback_query(F.data == "checkout")
@@ -393,7 +599,7 @@ async def checkout(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Корзина пуста", show_alert=True)
         return
     await cb.answer()
-    await cb.message.answer("Как тебя зовут? Напиши имя и фамилию.")
+    await answer_cb(cb, "Как тебя зовут? Напиши имя и фамилию.")
     await state.set_state(OrderForm.name)
 
 @router.message(OrderForm.name)
@@ -406,26 +612,55 @@ async def form_name(message: Message, state: FSMContext):
     await message.answer("Номер телефона для связи. Можно нажать кнопку или ввести вручную.", reply_markup=phone_kb())
     await state.set_state(OrderForm.phone)
 
+def address_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=PICKUP_LABEL)]], resize_keyboard=True, one_time_keyboard=True,
+    )
+
 @router.message(OrderForm.phone)
 async def form_phone(message: Message, state: FSMContext):
-    raw = message.contact.phone_number if message.contact else message.text
-    phone, err = validate_phone(raw)
+    if message.contact:
+        if message.contact.user_id not in (None, message.from_user.id):
+            await message.answer("Это чужой контакт. Нажми «Отправить мой номер» или введи свой номер.", reply_markup=phone_kb())
+            return
+        phone, err = validate_phone(message.contact.phone_number, from_contact=True)
+    else:
+        phone, err = validate_phone(message.text)
     if err:
         await message.answer(err, reply_markup=phone_kb())
         return
     await state.update_data(phone=phone)
-    await message.answer("Куда доставляем? Город и адрес. Если самовывоз — так и напиши.", reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        "Куда доставляем? Напиши город, улицу и номер дома (квартиру — если есть), "
+        "например: Москва, Тверская, 7, кв. 10. Если самовывоз — нажми кнопку «Самовывоз».",
+        reply_markup=address_kb(),
+    )
     await state.set_state(OrderForm.address)
 
 @router.message(OrderForm.address)
 async def form_address(message: Message, state: FSMContext):
     address, err = validate_address(message.text)
     if err:
-        await message.answer(err)
+        await message.answer(err, reply_markup=address_kb())
         return
     await state.update_data(address=address)
-    await message.answer("Комментарий к заказу: пожелания, удобное время. Если нечего добавить — напиши «нет».")
+    await message.answer(
+        "Комментарий к заказу: пожелания, удобное время. Если нечего добавить — напиши «нет».",
+        reply_markup=ReplyKeyboardRemove(),
+    )
     await state.set_state(OrderForm.comment)
+
+async def show_review(bot: Bot, user_id: int, state: FSMContext, data: dict, cart: dict) -> None:
+    await state.update_data(cart_fp=cart_fingerprint(cart))
+    await bot.send_message(
+        user_id,
+        build_order_text(data, cart) + "\n\nПроверь данные. Всё верно?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Подтвердить заказ", callback_data="confirm")],
+            [InlineKeyboardButton(text="Отменить", callback_data="cancel_order")],
+        ]),
+    )
+    await state.set_state(OrderForm.confirm)
 
 @router.message(OrderForm.comment)
 async def form_comment(message: Message, state: FSMContext):
@@ -441,25 +676,90 @@ async def form_comment(message: Message, state: FSMContext):
         await state.clear()
         await message.answer("Корзина пуста.", reply_markup=main_menu_kb())
         return
-    await message.answer(
-        build_order_text(data, cart) + "\n\nПроверь данные. Всё верно?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Подтвердить заказ", callback_data="confirm")],
-            [InlineKeyboardButton(text="Отменить", callback_data="cancel_order")],
-        ]),
-    )
-    await state.set_state(OrderForm.confirm)
+    await show_review(message.bot, message.from_user.id, state, data, cart)
 
 @router.callback_query(F.data == "cancel_order")
 async def cancel_order(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await cb.message.answer("Оформление отменено. Корзина сохранена.", reply_markup=main_menu_kb())
+    await answer_cb(cb, "Оформление отменено. Корзина сохранена.", reply_markup=main_menu_kb())
     await cb.answer()
+
+ADMIN_RETRY_DELAYS = (1, 3, 10)
+
+def format_order(lines: list[str], total: int, data: dict) -> str:
+    return "\n".join([
+        "Заказ", "", *lines,
+        "", f"Итого: {total} руб.", "Брелок в подарок", "",
+        f"Имя: {html.escape(str(data.get('name', '')))}",
+        f"Телефон: {html.escape(str(data.get('phone', '')))}",
+        f"Адрес: {html.escape(str(data.get('address', '')))}",
+        f"Комментарий: {html.escape(str(data.get('comment') or '—'))}",
+    ])
+
+def build_order_text(data: dict, cart: dict) -> str:
+    """Текст заказа из корзины. Цены берутся только из каталога."""
+    lines = [
+        f"{html.escape(PRODUCTS[i['id']]['name'])}, размер: {SIZE_LABEL}, {i['qty']} шт. — "
+        f"{PRODUCTS[i['id']]['price'] * i['qty']} руб."
+        for i in cart.values()
+    ]
+    return format_order(lines, cart_total(cart), data)
+
+def build_saved_order_text(order: dict) -> str:
+    lines = [
+        f"{html.escape(str(i['name']))}, размер: {i.get('size') or SIZE_LABEL}, {i['qty']} шт. — {i['price'] * i['qty']} руб."
+        for i in order["items"]
+    ]
+    return format_order(lines, order["total"], order)
+
+async def notify_admin(bot: Bot, order: dict) -> bool:
+    """Отправляет заказ админу с повторами. Заказ помечается доставленным только после успеха."""
+    if not ADMIN_ID:
+        return False
+    text = (f"Новый заказ #{order['id']}\n\n{build_saved_order_text(order)}\n\n"
+            f"@{html.escape(order.get('username') or '—')}, ID {order['user_id']}")
+    for attempt, delay in enumerate((0, *ADMIN_RETRY_DELAYS)):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            await bot.send_message(ADMIN_ID, text)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(min(e.retry_after, 30))
+        except TelegramForbiddenError:
+            log.error("Админ не получает сообщения: нужно открыть бота и нажать /start. Заказ #%s сохранён.", order["id"])
+            return False
+        except (TelegramNetworkError, asyncio.TimeoutError):
+            log.warning("Сеть недоступна при отправке заказа #%s админу (попытка %s)", order["id"], attempt + 1)
+        except TelegramAPIError as e:
+            log.error("Telegram отклонил уведомление о заказе #%s: %s", order["id"], type(e).__name__)
+            return False
+        else:
+            try:
+                update_order(order["id"], admin_notified=True)
+            except StorageError:
+                log.exception("Не удалось пометить заказ #%s как доставленный админу", order["id"])
+            return True
+    log.error("Заказ #%s сохранён, но админу не доставлен; повторю позже", order["id"])
+    return False
+
+async def retry_pending_notifications(bot: Bot) -> None:
+    """Раз в минуту досылает админу заказы, которые не удалось доставить (в том числе после рестарта)."""
+    while True:
+        try:
+            if ADMIN_ID:
+                for order in load_orders():
+                    if order.get("admin_notified") is False:
+                        await notify_admin(bot, order)
+        except StorageError:
+            log.exception("Не удалось прочитать заказы для повторной отправки")
+        except Exception:
+            log.exception("Ошибка при повторной отправке уведомлений")
+        await asyncio.sleep(60)
 
 @router.callback_query(OrderForm.confirm, F.data == "confirm")
 async def confirm_order(cb: CallbackQuery, state: FSMContext):
     uid = cb.from_user.id
-    if uid in PROCESSING:  # повторное нажатие, пока заказ ещё оформляется
+    if uid in PROCESSING:  # повторное нажатие, пока заказ уже оформляется
         await cb.answer()
         return
     PROCESSING.add(uid)
@@ -469,7 +769,7 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
         if clean is None:
             await cb.answer("Данные не прошли проверку", show_alert=True)
             await state.set_state(OrderForm.name)
-            await cb.message.answer("Данные заказа не прошли проверку. Давай заполним заново. Как тебя зовут?")
+            await answer_cb(cb, "Данные заказа не прошли проверку. Давай заполним заново. Как тебя зовут?")
             return
         cart = clean_cart(get_cart(uid))
         CARTS[uid] = cart
@@ -477,71 +777,77 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Корзина пуста", show_alert=True)
             await state.clear()
             return
+        if data.get("cart_fp") != cart_fingerprint(cart):
+            # корзину изменили после показа итога — заказ не оформляем, показываем актуальный
+            await cb.answer("Корзина изменилась. Проверь заказ ещё раз.", show_alert=True)
+            await show_review(cb.bot, uid, state, clean, cart)
+            return
         try:
-            await cb.message.edit_reply_markup(reply_markup=None)
-        except TelegramBadRequest:
-            pass
-        order_id = next_order_number()
-        order = {
-            "id": order_id,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "user_id": uid,
-            "username": cb.from_user.username,
-            "items": [
-                {"id": i["id"], "name": PRODUCTS[i["id"]]["name"], "size": SIZE_LABEL,
-                 "qty": i["qty"], "price": PRODUCTS[i["id"]]["price"]}
-                for i in cart.values()
-            ],
-            "total": cart_total(cart),
-            **clean,
-            "gift": "брелок",
-        }
-        save_order(order)
+            order = add_order({
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "user_id": uid,
+                "username": cb.from_user.username,
+                "items": [
+                    {"id": i["id"], "name": PRODUCTS[i["id"]]["name"], "size": SIZE_LABEL,
+                     "qty": i["qty"], "price": PRODUCTS[i["id"]]["price"]}
+                    for i in cart.values()
+                ],
+                "total": cart_total(cart),
+                **clean,
+                "gift": "брелок",
+                **({"admin_notified": False} if ADMIN_ID else {}),
+            })
+        except StorageError:
+            log.exception("Не удалось сохранить заказ")
+            await cb.answer("Не удалось сохранить заказ", show_alert=True)
+            await answer_cb(cb, "Не получилось сохранить заказ. Корзина осталась на месте — попробуй подтвердить ещё раз через минуту.")
+            if ADMIN_ID:
+                try:
+                    await cb.bot.send_message(ADMIN_ID, "Внимание: бот не смог сохранить заказ (ошибка хранилища). Проверь логи.")
+                except TelegramAPIError:
+                    pass
+            return
         CARTS[uid] = {}
         await state.clear()
-        if ADMIN_ID:
-            admin_text = (f"Новый заказ #{order_id}\n\n{build_order_text(clean, cart)}\n\n"
-                          f"@{html.escape(cb.from_user.username or '—')}, ID {uid}")
-            try:
-                await cb.bot.send_message(ADMIN_ID, admin_text)
-            except Exception:
-                log.exception("Не смог отправить заказ админу")
-        await cb.message.answer(
-            f"Заказ #{order_id} принят.\n\nНапишем сюда для подтверждения и оплаты. Брелок зарезервирован.\nСпасибо.",
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except (TelegramBadRequest, AttributeError):
+            pass
+        await answer_cb(
+            cb,
+            f"Заказ #{order['id']} принят.\n\nНапишем сюда для подтверждения и оплаты. Брелок зарезервирован.\nСпасибо.",
             reply_markup=main_menu_kb(),
         )
         await cb.answer("Заказ оформлен")
+        await notify_admin(cb.bot, order)
     finally:
         PROCESSING.discard(uid)
 
-def build_order_text(data: dict, cart: dict) -> str:
-    lines = ["Заказ", ""]
-    for item in cart.values():
-        p = PRODUCTS[item["id"]]
-        lines.append(f"{html.escape(p['name'])}, размер: {SIZE_LABEL}, {item['qty']} шт. — {p['price'] * item['qty']} руб.")
-    lines += [
-        "", f"Итого: {cart_total(cart)} руб.", "Брелок в подарок", "",
-        f"Имя: {html.escape(str(data.get('name', '')))}",
-        f"Телефон: {html.escape(str(data.get('phone', '')))}",
-        f"Адрес: {html.escape(str(data.get('address', '')))}",
-        f"Комментарий: {html.escape(str(data.get('comment') or '—'))}",
-    ]
-    return "\n".join(lines)
+def is_admin(message: Message) -> bool:
+    return bool(ADMIN_ID) and message.from_user is not None and message.from_user.id == ADMIN_ID \
+        and message.chat.type == "private"
 
 @router.message(Command("orders"))
 async def admin_orders(message: Message):
-    if message.from_user.id != ADMIN_ID or not ADMIN_ID:
+    if not is_admin(message):
+        return  # обычным пользователям бот не отвечает и ничего не раскрывает
+    try:
+        orders = load_orders()
+    except StorageError:
+        log.exception("Не удалось прочитать заказы")
+        await message.answer("Не удалось прочитать файл заказов. Он не изменён, подробности в логах.")
         return
-    orders = load_orders()
     if not orders:
         await message.answer("Заказов пока нет.")
         return
     last = orders[-10:]
     parts = [f"Последние {len(last)} из {len(orders)} заказов"]
     for order in reversed(last):
+        flag = " (не доставлен админу)" if order.get("admin_notified") is False else ""
         parts.append(
-            f"\n#{order['id']} · {order['created_at'][:16].replace('T', ' ')} · {order['total']} руб.\n"
-            f"{html.escape(order.get('name', ''))} · {html.escape(str(order.get('phone', '')))}\n"
+            f"\n#{html.escape(str(order.get('id', '?')))} · {html.escape(str(order.get('created_at', ''))[:16].replace('T', ' '))} · "
+            f"{html.escape(str(order.get('total', '')))} руб.{flag}\n"
+            f"{html.escape(str(order.get('name', '')))} · {html.escape(str(order.get('phone', '')))}\n"
             f"@{html.escape(order.get('username') or '—')}"
         )
     await message.answer("\n".join(parts))
@@ -550,17 +856,65 @@ async def admin_orders(message: Message):
 async def unknown_callback(cb: CallbackQuery):
     await cb.answer("Эта кнопка устарела. Открой /start", show_alert=True)
 
+@router.errors()
+async def on_error(event: ErrorEvent, bot: Bot):
+    exc = event.exception
+    if isinstance(exc, TelegramBadRequest) and any(
+            t in str(exc) for t in ("query is too old", "message is not modified", "query ID is invalid")):
+        return True
+    if isinstance(exc, TelegramForbiddenError):
+        log.info("Пользователь заблокировал бота")
+        return True
+    log.error("Ошибка в обработчике: %s", type(exc).__name__, exc_info=(type(exc), exc, exc.__traceback__))
+    update = event.update
+    chat_id = None
+    if update.message and update.message.from_user:
+        chat_id = update.message.from_user.id
+    elif update.callback_query:
+        chat_id = update.callback_query.from_user.id
+    if chat_id:
+        try:
+            await bot.send_message(chat_id, "Что-то пошло не так. Попробуй ещё раз или открой /start.")
+        except Exception:
+            pass
+    return True
+
+async def start_bot_with_retry(bot: Bot) -> None:
+    for attempt in range(1, 6):
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            return
+        except (TelegramNetworkError, asyncio.TimeoutError):
+            log.warning("Нет связи с Telegram при запуске (попытка %s из 5)", attempt)
+            await asyncio.sleep(min(2 ** attempt, 20))
+    raise SystemExit("Не удалось связаться с Telegram при запуске.")
+
 async def main():
     if not BOT_TOKEN:
-        raise SystemExit("Не задан BOT_TOKEN. Укажи новый токен в переменной окружения.")
+        raise SystemExit("Не задан BOT_TOKEN. Укажи токен в переменной окружения.")
+    if _ADMIN_ID_INVALID:
+        raise SystemExit("ADMIN_ID должен быть числом (Telegram ID).")
     if not ADMIN_ID:
-        log.warning("ADMIN_ID не задан — заказы сохраняются только в orders.json")
+        log.warning("ADMIN_ID не задан — заказы сохраняются, но админу уведомления не приходят")
+    if not HAS_PERSISTENT_STORAGE:
+        log.warning("Постоянный том не подключён: заказы хранятся на временном диске и пропадут при деплое")
+    validate_catalog()
+    acquire_instance_lock()
+    migrate_legacy_orders()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
-    await bot.delete_webhook(drop_pending_updates=True)
-    log.info("Бот запущен")
-    await dp.start_polling(bot)
+    retry_task = None
+    try:
+        await start_bot_with_retry(bot)
+        retry_task = asyncio.create_task(retry_pending_notifications(bot))
+        log.info("Бот запущен")
+        await dp.start_polling(bot)
+    finally:
+        if retry_task:
+            retry_task.cancel()
+        await bot.session.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
+

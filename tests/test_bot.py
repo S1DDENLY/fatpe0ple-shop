@@ -1,7 +1,12 @@
 """Тесты бота. Запуск: python -m pytest tests -q  (токен ненастоящий, сеть не нужна)."""
 import asyncio
+import importlib
+import json
+import logging
 import os
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -89,29 +94,51 @@ def h(tmp_path, monkeypatch):
 
 
 # ---------- проверка полей ----------
-@pytest.mark.parametrize("v", ["Ян", "Иван Петров", "Анна-Мария Ли", "John Smith", "  Иван   Петров  ", "а" * 60])
+@pytest.mark.parametrize("v", ["Ян", "Иван Петров", "Анна-Мария Ли", "John Smith", "  Иван   Петров  ", "Ольга Д'Арси",
+                               "Мария Ивановна Сидорова", "Хусаинов Рустам", "Ксения Мстиславская", "Ли Ван", "Lynn Smyth",
+                               "Скуратов Иван", "Артём Ёлкин", "Jean-Luc Picard", "Шамсутдинов Альберт", "Удалов Тамерлан"])
 def test_name_valid(v):
-    assert b.validate_name(v)[1] is None
+    assert b.validate_name(v)[1] is None, v
 
-@pytest.mark.parametrize("v", ["", " ", "И", "а" * 61, "Иван1", "Ivan_Petrov", "Иван!", "-Иван", "Иван-", "<b>x</b>", None])
+@pytest.mark.parametrize("v", ["", " ", "И", "а" * 61, "Иван1", "Ivan_Petrov", "Иван!", "-Иван", "Иван-", "<b>x</b>", None,
+                               "аааааа", "йцукен", "qwerty asdfg", "Ктрнгк", "Иvан", "тест", "test", "х у й", "Иван Хуев",
+                               "Пиздец", "fuckyou", "Shit", "😀", "12345"])
 def test_name_invalid(v):
-    assert b.validate_name(v)[1] is not None
+    assert b.validate_name(v)[1] is not None, v
 
-@pytest.mark.parametrize("v", ["+7 900 000-00-00", "8 (900) 123-45-67", "9001234567", "+1 (415) 555-2671", "+" + "1" * 15])
-def test_phone_valid(v):
-    assert b.validate_phone(v)[1] is None
+@pytest.mark.parametrize("v,norm", [
+    ("+7 912 345-67-89", "+79123456789"), ("8 (912) 345-67-89", "+79123456789"), ("89123456789", "+79123456789"),
+    ("79123456789", "+79123456789"), ("9123456789", "+79123456789"), ("+7(912)345-67-89", "+79123456789"),
+    ("+49 30 123456", "+4930123456"), ("+44 20 7946 0958", "+442079460958"), ("+1 (415) 555-2671", "+14155552671"),
+    ("+7 701 123 45 67", "+77011234567")])
+def test_phone_valid_and_normalized(v, norm):
+    assert b.validate_phone(v) == (norm, None)
 
-@pytest.mark.parametrize("v", ["123456789", "1" * 16, "abc", "+7 900 abc 00 00", "79001234567+", "7+9001234567", "", None, "+7900123456a"])
+@pytest.mark.parametrize("v", ["123456789", "1" * 16, "abc", "+7 900 abc 00 00", "79001234567+", "7+9001234567", "", None,
+                               "+7 111 111 11 11", "8 800", "+7 (912) 345-67", "441234567890", "+999 123 456 789", "+0 123 456 7890"])
 def test_phone_invalid(v):
-    assert b.validate_phone(v)[1] is not None
+    assert b.validate_phone(v)[1] is not None, v
 
-@pytest.mark.parametrize("v", ["Москва, ул. Ленина, д. 5, кв. 10", "самовывоз", "Самовывоз", "Pickup", "Санкт-Петербург Невский 1"])
+def test_phone_from_contact_without_plus():
+    assert b.validate_phone("79123456789", from_contact=True) == ("+79123456789", None)
+    assert b.validate_phone("4930123456", from_contact=True) == ("+4930123456", None)
+
+@pytest.mark.parametrize("v", ["Москва, ул. Ленина, д. 5, кв. 10", "Москва, Тверская, 7", "Санкт-Петербург Невский проспект 1",
+                               "г. Казань, ул. Баумана, 5/2", "Нижний Новгород, Рождественская 12А", "Екатеринбург, Ленина, 5, офис 3"])
 def test_address_valid(v):
-    assert b.validate_address(v)[1] is None
+    assert b.validate_address(v)[1] is None, v
 
-@pytest.mark.parametrize("v", ["", "abc", "ул 1", "aaaaaaaaaa", "!!!!!!!!!!", "12345678", "а" * 201, None, "..... ....."])
+@pytest.mark.parametrize("v", ["", "abc", "ул 1", "aaaaaaaaaa", "!!!!!!!!!!", "12345678", "а" * 201, None, "..... .....",
+                               "Москва", "Москва, Тверская", "Москва, ул. Тверская", "Тверская 7", "Москва 5", "ул. Ленина, 5",
+                               "Москва, Тверская, кв. 7", "aaa bbb 5", "ааа ббб ввв 5", "🙂🙂🙂🙂🙂"])
 def test_address_invalid(v):
-    assert b.validate_address(v)[1] is not None
+    assert b.validate_address(v)[1] is not None, v
+
+def test_pickup_is_explicit_and_exact():
+    assert b.validate_address("Самовывоз") == ("Самовывоз", None)
+    assert b.validate_address(" самовывоз! ")[0] == "Самовывоз"
+    assert b.validate_address("pickup")[0] == "Самовывоз"
+    assert b.validate_address("самовывоз из Москвы asdf asdf")[1] is not None
 
 def test_comment():
     assert b.validate_comment("") == ("", None)
@@ -214,18 +241,18 @@ async def start_checkout(h):
 async def test_full_checkout_saves_and_notifies_admin(h):
     await start_checkout(h)
     await h.say("Иван Петров")
-    await h.contact("+7 900 000-00-00")
+    await h.contact("+7 912 345-67-89")
     await h.say("Москва, ул. Ленина, д. 5")
     await h.say("<b>позвонить</b> & не стучать")
     summary = h.session.texts(h.uid)[-1]
     for part in ["ONE SIZE", "2 шт.", "3000 руб.", "1250 руб.", "Итого: 4250", "Иван Петров",
-                 "+7 900 000-00-00", "Москва, ул. Ленина, д. 5", "&lt;b&gt;позвонить&lt;/b&gt; &amp; не стучать"]:
+                 "+79123456789", "Москва, ул. Ленина, д. 5", "&lt;b&gt;позвонить&lt;/b&gt; &amp; не стучать"]:
         assert part in summary, part
     await h.tap("confirm")
     orders = b.load_orders()
     assert len(orders) == 1
     o = orders[0]
-    assert o["total"] == 4250 and o["name"] == "Иван Петров" and o["phone"] == "+7 900 000-00-00"
+    assert o["total"] == 4250 and o["name"] == "Иван Петров" and o["phone"] == "+79123456789"
     assert all(i["size"] == "ONE SIZE" for i in o["items"]) and len(o["items"]) == 2
     admin = h.session.texts(999)
     assert len(admin) == 1 and "ONE SIZE" in admin[0] and "&lt;b&gt;" in admin[0] and "Новый заказ #0001" in admin[0]
@@ -242,7 +269,7 @@ async def test_invalid_input_is_rejected_with_retry(h):
     await h.say("Иван Петров")  # дошли до телефона
     await h.say("12345")
     await h.send_other(voice={"file_id": "x", "file_unique_id": "x", "duration": 1})
-    await h.say("+7 900 000-00-00")
+    await h.say("+7 912 345-67-89")
     await h.say("ааа")
     await h.send_other(photo=[{"file_id": "x", "file_unique_id": "x", "width": 1, "height": 1}])
     await h.say("Казань, Баумана 1")
@@ -258,7 +285,7 @@ async def test_invalid_input_is_rejected_with_retry(h):
 @pytest.mark.asyncio
 async def test_double_tap_confirm_creates_one_order(h):
     await start_checkout(h)
-    await h.say("Иван Петров"); await h.say("+79000000000"); await h.say("самовывоз"); await h.say("нет")
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
     await asyncio.gather(h.tap("confirm"), h.tap("confirm"), h.tap("confirm"))
     await h.tap("confirm")
     assert len(b.load_orders()) == 1
@@ -268,7 +295,7 @@ async def test_double_tap_confirm_creates_one_order(h):
 async def test_server_side_revalidation_on_confirm(h, monkeypatch):
     from aiogram.fsm.storage.base import StorageKey
     await start_checkout(h)
-    await h.say("Иван Петров"); await h.say("+79000000000"); await h.say("самовывоз"); await h.say("нет")
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
     key = StorageKey(h.bot.id, h.uid, h.uid)
     await h.dp.storage.update_data(key, {"name": "<script>1</script>", "phone": "12"})  # подменённые данные
     await h.tap("confirm")
@@ -276,15 +303,204 @@ async def test_server_side_revalidation_on_confirm(h, monkeypatch):
     assert h.last_alert() and "проверку" in h.last_alert()
 
 @pytest.mark.asyncio
-async def test_confirm_with_tampered_cart_is_sanitized(h):
+async def test_tampered_cart_is_not_submitted_then_sanitized(h):
     await start_checkout(h)
-    await h.say("Иван Петров"); await h.say("+79000000000"); await h.say("самовывоз"); await h.say("нет")
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
     b.CARTS[h.uid]["t1"]["qty"] = 9999
     b.CARTS[h.uid]["bad"] = {"id": "zzz", "qty": 1}
     await h.tap("confirm")
+    assert b.load_orders() == []                       # итог изменился после показа — заказ не создан
+    assert "Корзина изменилась" in h.last_alert()
+    await h.tap("confirm")                             # повторное подтверждение уже по актуальному итогу
     o = b.load_orders()[0]
     assert [i["qty"] for i in o["items"] if i["id"] == "t1"] == [20]
     assert all(i["id"] in b.PRODUCTS for i in o["items"])
+    assert o["total"] == 20 * 1500 + 1250
+
+@pytest.mark.asyncio
+async def test_cart_changed_after_review_requires_new_confirmation(h):
+    await start_checkout(h)
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
+    await h.tap("inc:h1")                              # старая кнопка корзины, пока открыт итог
+    await h.tap("confirm")
+    assert b.load_orders() == []
+    assert "Итого: 5500" in h.session.texts(h.uid)[-1]  # показан новый итог: 3000 + 2*1250
+    await h.tap("confirm")
+    assert b.load_orders()[0]["total"] == 5500
+
+
+# ---------- цены ----------
+def test_prices_come_from_catalog_only():
+    b.CARTS.clear()
+    b.CARTS[1] = {"t1": {"id": "t1", "qty": 3, "price": 1, "size": "S"}, "h1": {"id": "h1", "qty": 2, "price": -5}}
+    assert b.cart_total(b.CARTS[1]) == 3 * 1500 + 2 * 1250
+    assert b.cart_total(b.clean_cart(b.CARTS[1])) == 3 * 1500 + 2 * 1250
+
+def test_catalog_is_valid_and_prices_unchanged():
+    b.validate_catalog()
+    assert {p: v["price"] for p, v in b.PRODUCTS.items()} == {"t1": 1500, "t2": 1500, "t3": 1500, "t4": 1500, "t5": 1500, "h1": 1250}
+
+def test_catalog_rejects_bad_price(monkeypatch):
+    monkeypatch.setitem(b.PRODUCTS, "t9", {"name": "x", "price": -1, "type": "tshirt", "photo": "hat.jpg"})
+    with pytest.raises(SystemExit):
+        b.validate_catalog()
+    monkeypatch.setitem(b.PRODUCTS, "t9", {"name": "x", "price": True, "type": "tshirt", "photo": "hat.jpg"})
+    with pytest.raises(SystemExit):
+        b.validate_catalog()
+
+
+# ---------- админ ----------
+@pytest.mark.asyncio
+async def test_orders_command_only_for_admin(tmp_path, monkeypatch):
+    admin = Harness(tmp_path, monkeypatch, uid=999)
+    b.add_order({"created_at": "2026-01-01T10:00:00", "user_id": 5, "username": "u", "items": [], "total": 1500,
+                 "name": "Иван <b>", "phone": "+79123456789", "address": "x", "comment": ""})
+    await admin.say("/orders")
+    out = admin.session.texts(999)
+    assert len(out) == 1 and "#0001" in out[0] and "Иван &lt;b&gt;" in out[0]
+    stranger = Harness(tmp_path, monkeypatch, uid=5)
+    await stranger.say("/orders")
+    assert stranger.session.texts(5) == []            # ни ответа, ни данных чужих заказов
+    zero = Harness(tmp_path, monkeypatch, uid=0)
+    monkeypatch.setattr(b, "ADMIN_ID", 0)
+    await zero.say("/orders")
+    assert zero.session.calls == []
+
+@pytest.mark.asyncio
+async def test_orders_command_not_in_group_chat(tmp_path, monkeypatch):
+    admin = Harness(tmp_path, monkeypatch, uid=999)
+    admin.chat = Chat(id=-100, type="supergroup")
+    await admin.say("/orders")
+    assert admin.session.calls == []
+
+
+# ---------- надёжность ----------
+@pytest.mark.asyncio
+async def test_admin_notification_retried_and_marked(h, monkeypatch):
+    monkeypatch.setattr(b, "ADMIN_RETRY_DELAYS", (0, 0, 0))
+    from aiogram.exceptions import TelegramNetworkError
+    real = h.session.make_request
+    fail = {"n": 2}
+    async def flaky(bot, method, timeout=None):
+        if isinstance(method, SendMessage) and method.chat_id == 999 and fail["n"] > 0:
+            fail["n"] -= 1
+            raise TelegramNetworkError(method=method, message="boom")
+        return await real(bot, method, timeout)
+    h.session.make_request = flaky
+    await start_checkout(h)
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
+    await h.tap("confirm")
+    assert b.load_orders()[0]["admin_notified"] is True and len(h.session.texts(999)) == 1
+
+@pytest.mark.asyncio
+async def test_admin_notification_failure_is_not_silent_and_is_retried_later(h, monkeypatch):
+    monkeypatch.setattr(b, "ADMIN_RETRY_DELAYS", (0, 0, 0))
+    from aiogram.exceptions import TelegramNetworkError
+    real = h.session.make_request
+    state = {"down": True}
+    async def down(bot, method, timeout=None):
+        if isinstance(method, SendMessage) and method.chat_id == 999 and state["down"]:
+            raise TelegramNetworkError(method=method, message="down")
+        return await real(bot, method, timeout)
+    h.session.make_request = down
+    await start_checkout(h)
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
+    await h.tap("confirm")
+    o = b.load_orders()[0]
+    assert o["admin_notified"] is False                       # заказ сохранён, но помечен недоставленным
+    assert any("Заказ #0001 принят" in t for t in h.session.texts(h.uid))   # клиент заказ получил
+    state["down"] = False
+    assert await b.notify_admin(h.bot, o) is True
+    assert b.load_orders()[0]["admin_notified"] is True
+
+@pytest.mark.asyncio
+async def test_storage_failure_keeps_cart_and_creates_no_order(h, monkeypatch):
+    await start_checkout(h)
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
+    def boom(fields): raise b.StorageError("disk full")
+    monkeypatch.setattr(b, "add_order", boom)
+    await h.tap("confirm")
+    assert b.get_cart(h.uid)
+    assert any("Не получилось сохранить" in t for t in h.session.texts(h.uid))
+    assert any("не смог сохранить" in t for t in h.session.texts(999))
+
+@pytest.mark.asyncio
+async def test_handler_exception_is_caught_and_user_informed(h, monkeypatch):
+    async def bad(*a, **k): raise RuntimeError("boom")
+    monkeypatch.setattr(b, "send_product_photo", bad)
+    await h.tap("add:t1")
+    assert any("Что-то пошло не так" in t for t in h.session.texts(h.uid))
+
+
+# ---------- хранение ----------
+def test_orders_survive_restart_and_ids_are_unique(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "ORDERS_FILE", tmp_path / "orders.json")
+    ids = [b.add_order({"user_id": 1, "total": 1})["id"] for _ in range(3)]
+    assert ids == ["0001", "0002", "0003"]
+    importlib.reload(b)                                       # «перезапуск»: модуль загружается заново
+    monkeypatch.setattr(b, "ORDERS_FILE", tmp_path / "orders.json")
+    assert [o["id"] for o in b.load_orders()] == ids
+    assert b.add_order({"user_id": 2, "total": 2})["id"] == "0004"
+
+def test_concurrent_writes_do_not_lose_or_duplicate(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "ORDERS_FILE", tmp_path / "orders.json")
+    with ThreadPoolExecutor(16) as ex:
+        list(ex.map(lambda i: b.add_order({"user_id": i, "total": i}), range(60)))
+    orders = b.load_orders()
+    assert len(orders) == 60 and len({o["id"] for o in orders}) == 60
+
+def test_corrupt_orders_file_is_never_overwritten(tmp_path, monkeypatch):
+    f = tmp_path / "orders.json"
+    monkeypatch.setattr(b, "ORDERS_FILE", f)
+    f.write_text("[{\"id\": \"0001\", \"name\": \"Иван\"", encoding="utf-8")  # оборванная запись
+    before = f.read_bytes()
+    with pytest.raises(b.StorageError):
+        b.add_order({"user_id": 1})
+    assert f.read_bytes() == before
+    assert list(tmp_path.glob("orders.corrupt-*.json"))       # копия сохранена
+
+def test_write_keeps_backup_and_no_tmp_left(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "ORDERS_FILE", tmp_path / "orders.json")
+    b.add_order({"user_id": 1}); b.add_order({"user_id": 2})
+    assert (tmp_path / "orders.json.bak").exists() and not (tmp_path / "orders.json.tmp").exists()
+    assert len(json.loads((tmp_path / "orders.json.bak").read_text(encoding="utf-8"))) == 1
+
+def test_legacy_orders_copied_to_volume_not_overwritten(tmp_path, monkeypatch):
+    legacy, vol = tmp_path / "old.json", tmp_path / "vol" / "orders.json"
+    legacy.write_text(json.dumps([{"id": "0007"}]), encoding="utf-8")
+    monkeypatch.setattr(b, "LEGACY_ORDERS_FILE", legacy); monkeypatch.setattr(b, "ORDERS_FILE", vol)
+    monkeypatch.setattr(b, "HAS_PERSISTENT_STORAGE", True)
+    b.migrate_legacy_orders()
+    assert b.load_orders() == [{"id": "0007"}]
+    legacy.write_text(json.dumps([{"id": "0001"}]), encoding="utf-8")
+    b.migrate_legacy_orders()                                 # том уже содержит заказы — не трогаем
+    assert b.load_orders() == [{"id": "0007"}]
+
+def test_second_instance_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "DATA_DIR", tmp_path)
+    code = ("import os,sys;os.environ['BOT_TOKEN']='1:x';sys.path.insert(0,%r);import bot;"
+            "from pathlib import Path;bot.DATA_DIR=Path(%r);bot.acquire_instance_lock(timeout=1)") % (str(Path(b.__file__).parent), str(tmp_path))
+    b.acquire_instance_lock()
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode != 0 and "другой экземпляр" in (r.stderr + r.stdout)
+
+
+# ---------- секреты ----------
+def test_logs_never_contain_token_or_admin_id(monkeypatch):
+    monkeypatch.setattr(b, "BOT_TOKEN", "9012345678:AAEabcdefghijklmnopqrstuvwxyz012345")
+    monkeypatch.setattr(b, "ADMIN_ID", 8070468875)
+    rec = logging.LogRecord("x", logging.ERROR, "f", 1, "url https://api.telegram.org/bot%s/getMe admin %s",
+                            (b.BOT_TOKEN, b.ADMIN_ID), None)
+    out = b.RedactingFormatter("%(message)s").format(rec)
+    assert "AAEabcdef" not in out and "8070468875" not in out and "[token]" in out
+
+@pytest.mark.asyncio
+async def test_bad_admin_id_env_fails_clearly(monkeypatch):
+    monkeypatch.setattr(b, "_ADMIN_ID_INVALID", True)
+    monkeypatch.setattr(b, "BOT_TOKEN", "1:x")
+    with pytest.raises(SystemExit) as e:
+        await b.main()
+    assert "ADMIN_ID" in str(e.value)
 
 @pytest.mark.asyncio
 async def test_confirm_without_state_is_ignored(h):
