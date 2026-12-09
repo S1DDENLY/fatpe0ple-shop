@@ -371,14 +371,18 @@ def _word_flags(w: str) -> int:
     flags = 0
     if re.search(r"[жшчщ][ыяю]", w):          # «жы», «шя»: так по-русски не пишут
         flags += 1
-    if len(w) >= 6 and sum(c in VOWELS for c in w) / len(w) < 0.3:
+    if len(w) >= 5 and sum(c in VOWELS for c in w) / len(w) < 0.3:
         flags += 1                            # слишком мало гласных
     if re.search(r"(?:жж|шш|чч|щщ|цц|хх|йй)$", w):
         flags += 1                            # «…жж» на конце
     if re.search(r"^[ьъы]|[аеиоуыэюяё][ьъ]", w):
         flags += 1
-    if re.search(r"[бвгджзйклмнпрстфхцчшщ]{5,}", w):
-        flags += 1                            # пять согласных подряд
+    for cluster in re.findall(r"[бвгджзйклмнпрстфхцчшщ]{4,}", w):
+        # «ск», «ств», «стн» и т. п. встречаются в настоящих фамилиях (Дзержинский, Мстиславский)
+        rest = re.sub(r"вств|ств|стн|стл|здн|рдц|нтск|нск|ндск|ск|ст", "", cluster)
+        if len(rest) >= 4 or (len(cluster) >= 5 and len(rest) >= 3):
+            flags += 1                        # «шлбх»: четыре согласных подряд
+            break
     return flags
 
 def _name_problem(name: str) -> str | None:

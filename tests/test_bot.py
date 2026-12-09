@@ -733,3 +733,36 @@ async def test_bad_size_callbacks_do_not_crash(h):
     for data in ["size:", "size:t1", "size:t1:S", "size:h1", "size:h1:ONE SIZE", "size:t1:XL:c", "addp:t1:XL:x"]:
         await h.tap(data)
     assert b.get_cart(h.uid) == {}
+
+# --- Регрессия: «ридор шлбха» (заказ с мусорным именем прошёл проверку) ---
+@pytest.mark.parametrize("v", ["ридор шлбха", "Ридор Шлбха"])
+def test_regression_gibberish_name_rejected(v):
+    value, err = b.validate_name(v)
+    assert value is None and "имя" in err.lower()
+
+
+@pytest.mark.parametrize("v", [
+    "Иван Иванов", "Анна-Мария Петрова", "John Smith", "Дмитрий Шпрехер", "Айгуль Хайруллина",
+    "Ли Си", "Мария Нгуен", "Игорь Мцыри", "Иван Ткачук", "Пётр Дзержинский", "Ярослав Мстиславский",
+    "Анна Христофорова", "Ольга Вздорнова", "Szczepański Łukasz",
+])
+def test_regression_legitimate_names_accepted(v):
+    assert b.validate_name(v)[1] is None, v
+
+
+def test_regression_phone_pickup_comment():
+    assert b.validate_phone("+79697226205") == ("+79697226205", None)
+    assert b.validate_phone("+7 (969) 722-62-05")[0] == "+79697226205"
+    assert b.validate_address("Самовывоз") == ("Самовывоз", None)
+    for c in ("—", "-", "нет", "", "  "):
+        assert b.validate_comment(c) == ("", None), c
+    assert b.validate_comment("Позвоните заранее") == ("Позвоните заранее", None)
+
+
+@pytest.mark.asyncio
+async def test_regression_exact_failed_order_returns_to_name(h):
+    await start_checkout(h)
+    await h.say("ридор шлбха")
+    assert b.load_orders() == []
+    await h.say("Иван Иванов")
+    assert await current_state(h) == "OrderForm:phone"
