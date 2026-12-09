@@ -8,6 +8,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -251,7 +252,7 @@ def render_cart(cart: dict) -> str:
     return "\n".join(lines)
 
 # ---------- Проверка данных заказа ----------
-NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё]+(?:[ \-'’][A-Za-zА-Яа-яЁё]+)*$")
+NAME_RE = re.compile(r"^[A-Za-zÀ-ÖØ-öø-ſА-Яа-яЁё]+(?:[ \-'’][A-Za-zÀ-ÖØ-öø-ſА-Яа-яЁё]+)*$")
 PHONE_RE = re.compile(r"^\+?[\d\s()\-]+$")
 PICKUP_WORDS = {"самовывоз", "pickup"}
 PICKUP_LABEL = "Самовывоз"
@@ -260,21 +261,59 @@ VOWELS = set("аеиоуыэюяaeiouy")
 KEYBOARD_MASH = ("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю", "qwertyuiop", "asdfghjkl", "zxcvbnm")
 PLACEHOLDER_NAMES = {"тест", "test", "имя", "name", "ыыы", "xxx", "нет", "аноним", "anonymous"}
 # Основы грубой брани. Для кириллицы ищем внутри слова, для латиницы — только в начале слова.
-PROFANITY_CYR = ("хуй", "хуе", "хуя", "хуи", "пизд", "бляд", "блят", "ебан", "ебат", "ебал", "ебуч",
-                 "ебну", "мудак", "мудил", "пидор", "пидар", "пидр", "гандон", "залуп", "шлюх", "сучар")
+PROFANITY_CYR = ("хуй", "хуе", "хуя", "хуи", "пизд", "бляд", "блят", "мудак", "мудил", "пидор", "пидар",
+                 "пидр", "гандон", "залуп", "шлюх", "сучар", "долбоеб", "уебан", "уебок")
+PROFANITY_EB = re.compile(
+    r"^(?:за|вы|у|по|на|до|от|при|раз|рас|пере|под|об|с|про|из|ис|недо|не)?"
+    r"еб(?:ан|ат|ал|уч|ну|ут|ёт|ет|ись|ыс)")
 PROFANITY_START = ("сука", "сучка", "fuck", "shit", "bitch", "cunt", "asshole", "nigger", "faggot")
 
 def _norm_word(w: str) -> str:
-    return w.lower().replace("ё", "е")
+    """Нижний регистр, ё→е, у латинских букв убираем диакритику (Szczepański → szczepanski)."""
+    out = []
+    for ch in w.lower().replace("ё", "е"):
+        if ord(ch) > 127 and ord(ch) < 0x250:
+            ch = "".join(c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
+        out.append(ch)
+    return "".join(out)
+
+def has_profanity(text: str) -> bool:
+    """Грубая брань по основам слов. Работает по словам, поэтому «небанальный» или «хлеб» не срабатывают."""
+    words = re.findall(r"[^\W\d_]+", text)
+    candidates = [_norm_word(w) for w in words]
+    # «х у й» через пробелы: склеиваем серии одиночных букв
+    run = ""
+    for w in candidates + [""]:
+        if len(w) == 1:
+            run += w
+        else:
+            if len(run) >= 3:
+                candidates.append(run)
+            run = ""
+    for w in candidates:
+        if any(stem in w for stem in PROFANITY_CYR) or PROFANITY_EB.match(w) or w.startswith(PROFANITY_START):
+            return True
+    return False
+
+def _word_flags(w: str) -> int:
+    """Признаки слова, не похожего на имя. Каждый по отдельности встречается у настоящих имён."""
+    flags = 0
+    if re.search(r"[жшчщ][ыяю]", w):          # «жы», «шя»: так по-русски не пишут
+        flags += 1
+    if len(w) >= 6 and sum(c in VOWELS for c in w) / len(w) < 0.3:
+        flags += 1                            # слишком мало гласных
+    if re.search(r"(?:жж|шш|чч|щщ|цц|хх|йй)$", w):
+        flags += 1                            # «…жж» на конце
+    if re.search(r"^[ьъы]|[аеиоуыэюяё][ьъ]", w):
+        flags += 1
+    if re.search(r"[бвгджзйклмнпрстфхцчшщ]{5,}", w):
+        flags += 1                            # пять согласных подряд
+    return flags
 
 def _name_problem(name: str) -> str | None:
     words = re.split(r"[ \-'’]", name)
-    # «х у й» через пробелы: склеиваем серии одиночных букв
-    glued = re.findall(r"(?:^|(?<=[ \-]))(?:[^\W\d_](?:[ \-]|$)){3,}", name + " ")
-    candidates = [_norm_word(w) for w in words] + [_norm_word(re.sub(r"[ \-]", "", g)) for g in glued]
-    for w in candidates:
-        if any(stem in w for stem in PROFANITY_CYR) or w.startswith(PROFANITY_START):
-            return "profanity"
+    if has_profanity(name):
+        return "profanity"
     for raw in words:
         w = _norm_word(raw)
         if re.search("[а-я]", w) and re.search("[a-z]", w):
@@ -283,6 +322,8 @@ def _name_problem(name: str) -> str | None:
             return "gibberish"        # «аааа»
         if len(w) >= 4 and not VOWELS & set(w):
             return "gibberish"        # «Ктрнгк»
+        if _word_flags(w) >= 2:
+            return "gibberish"        # «шлюжыжж»: сразу несколько признаков
         for row in KEYBOARD_MASH:
             if any(w[i:i + 5] in row for i in range(len(w) - 4)):
                 return "gibberish"    # «йцукен», «qwerty»
@@ -296,13 +337,15 @@ def validate_name(raw) -> tuple[str | None, str | None]:
     name = re.sub(r"\s+", " ", raw).strip()
     if not 2 <= len(name) <= 60:
         return None, "Имя должно быть от 2 до 60 символов. Напиши имя и фамилию ещё раз."
+    if len(name.split(" ")) < 2 or any(len(re.sub(r"[-'’]", "", w)) < 2 for w in name.split(" ")):
+        return None, "Напиши имя и фамилию — два слова, например: Иван Петров."
     if not NAME_RE.match(name):
         return None, "В имени можно использовать только русские и латинские буквы, пробелы, дефисы и апостроф. Напиши ещё раз."
     problem = _name_problem(name)
     if problem == "profanity":
-        return None, "Пожалуйста, напиши настоящее имя без грубых слов."
+        return None, "Пожалуйста, напиши настоящее имя и фамилию без грубых слов."
     if problem:
-        return None, "Не похоже на имя. Напиши имя и фамилию так, как их указывают в посылке."
+        return None, "Не похоже на настоящее имя. Напиши имя и фамилию так, как они указаны в паспорте, например: Иван Петров."
     return name, None
 
 PHONE_HINT = "Например: +7 912 345-67-89 или 8 912 345-67-89. Для другой страны начни с + и кода страны."
@@ -320,14 +363,12 @@ def validate_phone(raw, from_contact: bool = False) -> tuple[str | None, str | N
             number = phonenumbers.parse("+" + digits, None)
         elif len(digits) == 11 and digits[0] in "78":
             number = phonenumbers.parse(digits, "RU")
-        elif len(digits) == 10:
-            number = phonenumbers.parse(digits, "RU")
         else:
             return None, f"Номер не из России нужно писать с + и кодом страны. {PHONE_HINT}"
     except phonenumbers.NumberParseException:
         return None, f"Не получилось распознать номер. {PHONE_HINT}"
-    if not phonenumbers.is_valid_number(number):
-        return None, f"Такого номера не существует. {PHONE_HINT}"
+    if not phonenumbers.is_valid_number(number) or (number.country_code == 7 and len(digits) != 11):
+        return None, f"Номер не прошёл проверку формата (в России — ровно 11 цифр). {PHONE_HINT}"
     return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164), None
 
 ADDRESS_SERVICE_WORDS = {
@@ -346,7 +387,9 @@ def validate_address(raw) -> tuple[str | None, str | None]:
     hint = "Напиши город, улицу и номер дома (квартиру — если есть). Например: Москва, Тверская, 7, кв. 10. Или нажми «Самовывоз»."
     if not isinstance(raw, str):
         return None, f"Адрес нужно написать текстом. {hint}"
-    address = re.sub(r"\s+", " ", CTRL_RE.sub("", raw)).strip()
+    if CTRL_RE.search(raw):
+        return None, f"В адресе есть недопустимые символы. {hint}"
+    address = re.sub(r"\s+", " ", raw).strip()
     if address.lower().strip(" .!") in PICKUP_WORDS:
         return PICKUP_LABEL, None
     if not 5 <= len(address) <= 200:
@@ -371,11 +414,15 @@ def validate_address(raw) -> tuple[str | None, str | None]:
 def validate_comment(raw) -> tuple[str | None, str | None]:
     if not isinstance(raw, str):
         return None, "Комментарий нужно написать текстом. Если нечего добавить — напиши «нет»."
-    comment = CTRL_RE.sub("", raw).strip()
+    comment = raw.strip()
     if comment.lower() in {"нет", "-", "—", "no"}:
-        comment = ""
+        return "", None
+    if CTRL_RE.search(comment):
+        return None, "В комментарии есть недопустимые символы. Напиши обычным текстом или «нет»."
     if len(comment) > MAX_COMMENT:
-        return None, f"Комментарий слишком длинный ({len(comment)} из {MAX_COMMENT} символов). Сократи его."
+        return None, f"Комментарий слишком длинный ({len(comment)} из {MAX_COMMENT} символов). Сократи его или напиши «нет»."
+    if has_profanity(comment):
+        return None, "Пожалуйста, без грубых слов и оскорблений. Напиши комментарий ещё раз или «нет»."
     return comment, None
 
 def validate_order_data(data: dict) -> tuple[dict | None, str | None]:
@@ -599,7 +646,8 @@ async def checkout(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Корзина пуста", show_alert=True)
         return
     await cb.answer()
-    await answer_cb(cb, "Как тебя зовут? Напиши имя и фамилию.")
+    await answer_cb(cb, FIELD_PROMPTS["name"])
+    await state.update_data(review=False)
     await state.set_state(OrderForm.name)
 
 @router.message(OrderForm.name)
@@ -609,8 +657,49 @@ async def form_name(message: Message, state: FSMContext):
         await message.answer(err)
         return
     await state.update_data(name=name)
-    await message.answer("Номер телефона для связи. Можно нажать кнопку или ввести вручную.", reply_markup=phone_kb())
-    await state.set_state(OrderForm.phone)
+    if await back_to_review(message.bot, message.from_user.id, state):
+        return
+    await ask(message.bot, message.from_user.id, state, "phone")
+
+FIELDS = ("name", "phone", "address", "comment")
+FIELD_LABELS = {"name": "Имя", "phone": "Телефон", "address": "Адрес", "comment": "Комментарий"}
+FIELD_VALIDATORS = {"name": validate_name, "phone": validate_phone,
+                    "address": validate_address, "comment": validate_comment}
+FIELD_PROMPTS = {
+    "name": "Как тебя зовут? Напиши имя и фамилию.",
+    "phone": "Номер телефона для связи. Можно нажать кнопку или ввести вручную.",
+    "address": ("Куда доставляем? Напиши город, улицу и номер дома (квартиру — если есть), "
+                "например: Москва, Тверская, 7, кв. 10. Если самовывоз — нажми кнопку «Самовывоз»."),
+    "comment": "Комментарий к заказу: пожелания, удобное время. Если нечего добавить — напиши «нет».",
+}
+
+def field_markup(field: str):
+    return {"phone": phone_kb, "address": address_kb}.get(field, ReplyKeyboardRemove)()
+
+async def ask(bot: Bot, user_id: int, state: FSMContext, field: str, error: str | None = None) -> None:
+    """Возвращает клиента к конкретному полю. Остальные введённые данные не трогаем."""
+    await state.set_state(getattr(OrderForm, field))
+    text = FIELD_PROMPTS[field] if error is None else f"{error}\n\n{FIELD_PROMPTS[field]}"
+    await bot.send_message(user_id, text, reply_markup=field_markup(field))
+
+async def back_to_review(bot: Bot, user_id: int, state: FSMContext) -> bool:
+    """Если клиент исправляет поле после итога — проверяем всё и снова показываем итог."""
+    data = await state.get_data()
+    if not data.get("review"):
+        return False
+    clean, bad = validate_order_data(data)
+    if clean is None:
+        _, err = FIELD_VALIDATORS[bad](data.get(bad, "" if bad == "comment" else None))
+        await ask(bot, user_id, state, bad, error=err)
+        return True
+    cart = clean_cart(get_cart(user_id))
+    CARTS[user_id] = cart
+    if not cart:
+        await state.clear()
+        await bot.send_message(user_id, "Корзина пуста.", reply_markup=main_menu_kb())
+        return True
+    await show_review(bot, user_id, state, clean, cart)
+    return True
 
 def address_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
@@ -630,12 +719,9 @@ async def form_phone(message: Message, state: FSMContext):
         await message.answer(err, reply_markup=phone_kb())
         return
     await state.update_data(phone=phone)
-    await message.answer(
-        "Куда доставляем? Напиши город, улицу и номер дома (квартиру — если есть), "
-        "например: Москва, Тверская, 7, кв. 10. Если самовывоз — нажми кнопку «Самовывоз».",
-        reply_markup=address_kb(),
-    )
-    await state.set_state(OrderForm.address)
+    if await back_to_review(message.bot, message.from_user.id, state):
+        return
+    await ask(message.bot, message.from_user.id, state, "address")
 
 @router.message(OrderForm.address)
 async def form_address(message: Message, state: FSMContext):
@@ -644,19 +730,21 @@ async def form_address(message: Message, state: FSMContext):
         await message.answer(err, reply_markup=address_kb())
         return
     await state.update_data(address=address)
-    await message.answer(
-        "Комментарий к заказу: пожелания, удобное время. Если нечего добавить — напиши «нет».",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    await state.set_state(OrderForm.comment)
+    if await back_to_review(message.bot, message.from_user.id, state):
+        return
+    await ask(message.bot, message.from_user.id, state, "comment")
 
 async def show_review(bot: Bot, user_id: int, state: FSMContext, data: dict, cart: dict) -> None:
-    await state.update_data(cart_fp=cart_fingerprint(cart))
+    await state.update_data(cart_fp=cart_fingerprint(cart), review=True)
     await bot.send_message(
         user_id,
         build_order_text(data, cart) + "\n\nПроверь данные. Всё верно?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Подтвердить заказ", callback_data="confirm")],
+            [InlineKeyboardButton(text=f"Изменить: {FIELD_LABELS[f].lower()}", callback_data=f"edit:{f}")
+             for f in ("name", "phone")],
+            [InlineKeyboardButton(text=f"Изменить: {FIELD_LABELS[f].lower()}", callback_data=f"edit:{f}")
+             for f in ("address", "comment")],
             [InlineKeyboardButton(text="Отменить", callback_data="cancel_order")],
         ]),
     )
@@ -669,14 +757,9 @@ async def form_comment(message: Message, state: FSMContext):
         await message.answer(err)
         return
     await state.update_data(comment=comment)
-    data = await state.get_data()
-    cart = clean_cart(get_cart(message.from_user.id))
-    CARTS[message.from_user.id] = cart
-    if not cart:
+    await state.update_data(review=True)
+    if not await back_to_review(message.bot, message.from_user.id, state):
         await state.clear()
-        await message.answer("Корзина пуста.", reply_markup=main_menu_kb())
-        return
-    await show_review(message.bot, message.from_user.id, state, data, cart)
 
 @router.callback_query(F.data == "cancel_order")
 async def cancel_order(cb: CallbackQuery, state: FSMContext):
@@ -756,6 +839,15 @@ async def retry_pending_notifications(bot: Bot) -> None:
             log.exception("Ошибка при повторной отправке уведомлений")
         await asyncio.sleep(60)
 
+@router.callback_query(OrderForm.confirm, F.data.startswith("edit:"))
+async def edit_field(cb: CallbackQuery, state: FSMContext):
+    field = cb.data.split(":", 1)[1]
+    if field not in FIELDS:
+        await cb.answer("Эта кнопка устарела", show_alert=True)
+        return
+    await cb.answer()
+    await ask(cb.bot, cb.from_user.id, state, field)
+
 @router.callback_query(OrderForm.confirm, F.data == "confirm")
 async def confirm_order(cb: CallbackQuery, state: FSMContext):
     uid = cb.from_user.id
@@ -768,8 +860,8 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
         clean, bad_field = validate_order_data(data)
         if clean is None:
             await cb.answer("Данные не прошли проверку", show_alert=True)
-            await state.set_state(OrderForm.name)
-            await answer_cb(cb, "Данные заказа не прошли проверку. Давай заполним заново. Как тебя зовут?")
+            _, err = FIELD_VALIDATORS[bad_field](data.get(bad_field, "" if bad_field == "comment" else None))
+            await ask(cb.bot, uid, state, bad_field, error=f"Поле «{FIELD_LABELS[bad_field]}» не прошло проверку. {err}")
             return
         cart = clean_cart(get_cart(uid))
         CARTS[uid] = cart

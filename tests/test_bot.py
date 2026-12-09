@@ -94,7 +94,7 @@ def h(tmp_path, monkeypatch):
 
 
 # ---------- проверка полей ----------
-@pytest.mark.parametrize("v", ["Ян", "Иван Петров", "Анна-Мария Ли", "John Smith", "  Иван   Петров  ", "Ольга Д'Арси",
+@pytest.mark.parametrize("v", ["Ян Ли", "Иван Петров", "Анна-Мария Ли", "John Smith", "  Иван   Петров  ", "Ольга Д'Арси",
                                "Мария Ивановна Сидорова", "Хусаинов Рустам", "Ксения Мстиславская", "Ли Ван", "Lynn Smyth",
                                "Скуратов Иван", "Артём Ёлкин", "Jean-Luc Picard", "Шамсутдинов Альберт", "Удалов Тамерлан"])
 def test_name_valid(v):
@@ -108,14 +108,15 @@ def test_name_invalid(v):
 
 @pytest.mark.parametrize("v,norm", [
     ("+7 912 345-67-89", "+79123456789"), ("8 (912) 345-67-89", "+79123456789"), ("89123456789", "+79123456789"),
-    ("79123456789", "+79123456789"), ("9123456789", "+79123456789"), ("+7(912)345-67-89", "+79123456789"),
+    ("79123456789", "+79123456789"), ("+7(912)345-67-89", "+79123456789"), ("+79697226105", "+79697226105"),
     ("+49 30 123456", "+4930123456"), ("+44 20 7946 0958", "+442079460958"), ("+1 (415) 555-2671", "+14155552671"),
     ("+7 701 123 45 67", "+77011234567")])
 def test_phone_valid_and_normalized(v, norm):
     assert b.validate_phone(v) == (norm, None)
 
 @pytest.mark.parametrize("v", ["123456789", "1" * 16, "abc", "+7 900 abc 00 00", "79001234567+", "7+9001234567", "", None,
-                               "+7 111 111 11 11", "8 800", "+7 (912) 345-67", "441234567890", "+999 123 456 789", "+0 123 456 7890"])
+                               "+7 111 111 11 11", "8 800", "+7 (912) 345-67", "441234567890", "+999 123 456 789", "+0 123 456 7890",
+                               "9123456789", "+7 912 345-67-890", "+7 912 345-67-8", "8 912 345-67-8"])
 def test_phone_invalid(v):
     assert b.validate_phone(v)[1] is not None, v
 
@@ -507,3 +508,135 @@ async def test_confirm_without_state_is_ignored(h):
     await h.tap("addp:t1")
     await h.tap("confirm")
     assert b.load_orders() == []
+
+
+# ---------- регрессия: провалившийся реальный заказ ----------
+def test_real_world_failed_order_fields():
+    assert b.validate_name("шлюжыжж")[1] is not None            # одно слово, не имя и фамилия
+    assert b.validate_name("шлюжыжж Иванов")[1] is not None     # и с фамилией это не имя
+    assert b.validate_phone("+79697226105") == ("+79697226105", None)
+    assert b.validate_address("Самовывоз") == ("Самовывоз", None)
+    assert b.validate_comment("пидор")[1] is not None
+
+@pytest.mark.parametrize("v", ["Иван", "Анна", "Ян", "Шлюжыжж Иванов", "Иван Шлюжыжж", "Ыыы Ыыы", "Аььь Бвгдж",
+                               "ывапролдж Иванов", "Иван qwerty", "Иван Пидоров", "Иван Хуев", "Дмитрий  Ебанько",
+                               "а б", "Иван Пётр1"])
+def test_name_requires_first_and_last_and_rejects_gibberish(v):
+    assert b.validate_name(v)[1] is not None, v
+
+@pytest.mark.parametrize("v", ["Анна-Мария Ли", "Иван Петров-Водкин", "Ким Чен", "Ли Ян", "Шамсутдинов Альберт Рамильевич",
+                               "Ксения Мстиславская", "Хрущёв Никита", "Жуков Георгий", "Чжан Вэй", "Ткачук Олег",
+                               "Прохоров Михаил", "Борщев Андрей", "Иван Небаев", "Хлебников Артём", "Мария Д'Арси",
+                               "Jean-Luc Picard", "Krzysztof Szczepański", "Schmidt Hans", "José García", "Zoë Müller", "Smith John", "Нурсултан Назарбаев",
+                               "Жылкыбай Нурпеисов", "Чингиз Айтматов", "Светлана Жжёнова"])
+def test_legitimate_names_are_accepted(v):
+    assert b.validate_name(v)[1] is None, v
+
+@pytest.mark.parametrize("v", ["пидор", "Ты пидор", "хуй", "иди нахуй", "ЕБАНЫЙ магазин", "бляд", "fuck you", "Shit", "шлюха",
+                               "п и д о р", "заебись", "мудак"])
+def test_comment_rejects_profanity(v):
+    assert b.validate_comment(v)[1] is not None, v
+
+@pytest.mark.parametrize("v", ["нет", "Нет", "", "   ", "Позвоните после 18:00", "Оставьте у консьержа", "Небанальный подарок, пожалуйста",
+                               "Хлеб не нужен, нужна футболка", "Требуется подарочная упаковка", "Звоните на WhatsApp",
+                               "Много строк\nвторая строка", "а" * 500])
+def test_comment_accepts_normal_text_unchanged(v):
+    value, err = b.validate_comment(v)
+    assert err is None
+    if v.strip().lower() != "нет":
+        assert value == v.strip()                              # текст клиента не меняется
+
+def test_comment_control_chars_rejected_not_deleted():
+    assert b.validate_comment("ок\x00плохо")[1] is not None
+    assert b.validate_comment("а" * 501)[1] is not None
+
+def test_phone_errors_do_not_claim_number_is_checked_or_active():
+    err = b.validate_phone("+7 111 111 11 11")[1]
+    assert "активн" not in err and "не существует" not in err
+
+async def fill(h, name="Иван Петров", phone="+79697226105", address="Самовывоз", comment="нет"):
+    await start_checkout(h)
+    await h.say(name); await h.say(phone); await h.say(address); await h.say(comment)
+
+async def current_state(h):
+    from aiogram.fsm.storage.base import StorageKey
+    return await h.dp.storage.get_state(StorageKey(h.bot.id, h.uid, h.uid))
+
+@pytest.mark.asyncio
+async def test_exact_failed_order_is_not_created_and_user_can_retry(h):
+    await start_checkout(h)
+    await h.say("шлюжыжж")                                      # имя отклонено, остаёмся на имени
+    assert await current_state(h) == "OrderForm:name"
+    await h.say("Иван Петров")
+    await h.contact("+79697226105") if False else await h.say("+79697226105")
+    await h.say("Самовывоз")
+    await h.say("пидор")                                        # комментарий отклонён, остаёмся на комментарии
+    assert await current_state(h) == "OrderForm:comment"
+    assert "грубых слов" in h.session.texts(h.uid)[-1]
+    assert b.load_orders() == []
+    await h.say("нет")                                          # исправили — снова итог, заказ ещё не создан
+    assert await current_state(h) == "OrderForm:confirm"
+    summary = h.session.texts(h.uid)[-1]
+    assert all(x in summary for x in ["ONE SIZE", "Итого: 4250", "Иван Петров", "+79697226105", "Самовывоз"])
+    assert b.load_orders() == []
+    await h.tap("confirm")
+    assert len(b.load_orders()) == 1
+
+@pytest.mark.asyncio
+async def test_invalid_field_at_confirm_returns_to_that_field_and_keeps_data(h):
+    from aiogram.fsm.storage.base import StorageKey
+    await fill(h)
+    key = StorageKey(h.bot.id, h.uid, h.uid)
+    await h.dp.storage.update_data(key, {"comment": "пидор"})   # подменённый комментарий
+    await h.tap("confirm")
+    assert b.load_orders() == []
+    assert await current_state(h) == "OrderForm:comment"        # именно комментарий, а не имя
+    data = await h.dp.storage.get_data(key)
+    assert data["name"] == "Иван Петров" and data["phone"] == "+79697226105" and data["address"] == "Самовывоз"
+    assert b.get_cart(h.uid)["t1"]["qty"] == 2 and b.get_cart(h.uid)["h1"]["qty"] == 1   # корзина цела
+    await h.say("Оставьте у двери")
+    assert await current_state(h) == "OrderForm:confirm"
+    assert "Оставьте у двери" in h.session.texts(h.uid)[-1] and "Итого: 4250" in h.session.texts(h.uid)[-1]
+    assert b.load_orders() == []
+    await h.tap("confirm")
+    assert b.load_orders()[0]["comment"] == "Оставьте у двери" and b.load_orders()[0]["total"] == 4250
+
+@pytest.mark.asyncio
+async def test_bad_name_at_confirm_returns_to_name_only(h):
+    from aiogram.fsm.storage.base import StorageKey
+    await fill(h)
+    key = StorageKey(h.bot.id, h.uid, h.uid)
+    await h.dp.storage.update_data(key, {"name": "шлюжыжж"})
+    await h.tap("confirm")
+    assert await current_state(h) == "OrderForm:name" and b.load_orders() == []
+    await h.say("Пётр Сидоров")
+    assert await current_state(h) == "OrderForm:confirm"       # дальше не переспрашиваем телефон и адрес
+    assert "Пётр Сидоров" in h.session.texts(h.uid)[-1]
+
+@pytest.mark.asyncio
+async def test_edit_buttons_change_one_field_and_reshow_summary(h):
+    await fill(h, comment="Позвонить")
+    for field, new, shown in [("comment", "нет", "Комментарий: —"), ("name", "Пётр Сидоров", "Пётр Сидоров"),
+                              ("phone", "8 (912) 345-67-89", "+79123456789"), ("address", "Москва, Тверская, 7", "Москва, Тверская, 7")]:
+        await h.tap(f"edit:{field}")
+        assert await current_state(h) == f"OrderForm:{field}"
+        await h.say(new)
+        assert await current_state(h) == "OrderForm:confirm" and shown in h.session.texts(h.uid)[-1]
+    await h.tap("edit:bogus")
+    assert await current_state(h) == "OrderForm:confirm"
+    assert b.load_orders() == []
+    await h.tap("confirm")
+    o = b.load_orders()[0]
+    assert (o["name"], o["phone"], o["address"], o["comment"]) == ("Пётр Сидоров", "+79123456789", "Москва, Тверская, 7", "")
+
+@pytest.mark.asyncio
+async def test_total_recalculated_from_catalog_after_correction(h):
+    from aiogram.fsm.storage.base import StorageKey
+    await fill(h)
+    b.CARTS[h.uid]["t1"]["price"] = 1                          # подмена цены в корзине
+    await h.dp.storage.update_data(StorageKey(h.bot.id, h.uid, h.uid), {"comment": "мудак"})
+    await h.tap("confirm")
+    await h.say("нет")
+    assert "Итого: 4250" in h.session.texts(h.uid)[-1]
+    await h.tap("confirm")
+    assert b.load_orders()[0]["total"] == 4250
