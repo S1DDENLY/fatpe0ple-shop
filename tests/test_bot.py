@@ -150,61 +150,70 @@ def test_comment():
     assert b.validate_comment(None)[1] is not None
 
 
-# ---------- один размер ----------
-def test_one_size_everywhere():
-    assert not hasattr(b, "SIZES")
-    cart = {}
-    b.CARTS[1] = cart
-    for pid in b.PRODUCTS:
-        assert b.add_to_cart(1, pid)
-    text = b.render_cart(b.get_cart(1))
-    assert text.count("ONE SIZE") == len(b.PRODUCTS)
-    for s in ("S,", " M,", " L,", "XL", "XXL"):
-        assert s not in text
+# ---------- размеры ----------
+def test_tshirt_sizes_and_hat_one_size():
+    assert list(b.TSHIRT_SIZES) == ["M", "L", "XL", "2XL", "3XL"]
+    for pid, p in b.PRODUCTS.items():
+        assert b.sizes_for(pid) == (list(b.TSHIRT_SIZES) if p["type"] == "tshirt" else ["ONE SIZE"])
+    chart = b.size_chart_text()
+    for row in ("M (48)", "48–50", "67–71", "3XL (56)", "56–58", "76–80", "XL (52)", "72–75"):
+        assert row in chart
 
+def test_tshirt_requires_size_hat_does_not():
+    b.CARTS.clear()
+    assert not b.add_to_cart(1, "t1")            # футболка без размера
+    assert not b.add_to_cart(1, "t1", "ONE SIZE")
+    assert not b.add_to_cart(1, "t1", "S")
+    assert not b.add_to_cart(1, "h1", "XL")
+    assert b.add_to_cart(1, "t1", "XL") and b.add_to_cart(1, "t1", "M") and b.add_to_cart(1, "h1")
+    assert set(b.get_cart(1)) == {"t1:XL", "t1:M", "h1"}
+    text = b.render_cart(b.get_cart(1))
+    assert "XL x1" in text and "M x1" in text and "ONE SIZE x1" in text
 
 # ---------- корзина ----------
 def test_cart_quantities():
     b.CARTS.clear()
-    assert b.add_to_cart(1, "t1") and b.get_cart(1)["t1"]["qty"] == 1
-    assert b.change_qty(1, "t1", +1) and b.get_cart(1)["t1"]["qty"] == 2
-    assert b.change_qty(1, "t1", -1) and b.get_cart(1)["t1"]["qty"] == 1
-    assert b.change_qty(1, "t1", -1) and "t1" not in b.get_cart(1)
-    assert not b.change_qty(1, "t1", -1)  # уже нет
+    assert b.add_to_cart(1, "t1", "L") and b.get_cart(1)["t1:L"]["qty"] == 1
+    assert b.change_qty(1, "t1:L", +1) and b.get_cart(1)["t1:L"]["qty"] == 2
+    assert b.change_qty(1, "t1:L", -1) and b.get_cart(1)["t1:L"]["qty"] == 1
+    assert b.change_qty(1, "t1:L", -1) and "t1:L" not in b.get_cart(1)
+    assert not b.change_qty(1, "t1:L", -1)  # уже нет
 
 def test_cart_limit_20():
     b.CARTS.clear()
     for _ in range(25):
-        b.add_to_cart(1, "t2")
-    assert b.get_cart(1)["t2"]["qty"] == 20
-    assert not b.change_qty(1, "t2", +1)
-    assert b.get_cart(1)["t2"]["qty"] == 20
+        b.add_to_cart(1, "t2", "M")
+    assert b.get_cart(1)["t2:M"]["qty"] == 20
+    assert not b.change_qty(1, "t2:M", +1)
+    assert b.get_cart(1)["t2:M"]["qty"] == 20
 
 def test_invalid_pids_and_clean():
     b.CARTS.clear()
     for bad in ["zz", "", "t1|S", "../x", "t99", None, "T1"]:
-        assert not b.add_to_cart(1, bad)
+        assert not b.add_to_cart(1, bad, "M")
     assert b.get_cart(1) == {}
-    dirty = {"a": {"id": "t1", "qty": -3}, "b": {"id": "nope", "qty": 2}, "c": {"id": "t2", "qty": 500},
-             "d": {"id": "h1", "qty": True}, "e": "x", "f": {"id": "t3", "qty": 2}}
-    assert b.clean_cart(dirty) == {"t2": {"id": "t2", "size": "ONE SIZE", "qty": 20},
-                                   "t3": {"id": "t3", "size": "ONE SIZE", "qty": 2}}
+    dirty = {"a": {"id": "t1", "qty": -3, "size": "M"}, "b": {"id": "nope", "qty": 2}, "c": {"id": "t2", "qty": 500, "size": "XL"},
+             "d": {"id": "h1", "qty": True}, "e": "x", "f": {"id": "t3", "qty": 2, "size": "2XL"},
+             "g": {"id": "t4", "qty": 1, "size": "S"}, "h": {"id": "t4", "qty": 1}, "i": {"id": "h1", "qty": 2, "size": "XL"}}
+    assert b.clean_cart(dirty) == {"t2:XL": {"id": "t2", "size": "XL", "crop": False, "qty": 20},
+                                   "t3:2XL": {"id": "t3", "size": "2XL", "crop": False, "qty": 2},
+                                   "h1": {"id": "h1", "size": "ONE SIZE", "crop": False, "qty": 2}}
 
 @pytest.mark.asyncio
 async def test_bad_callbacks_do_not_crash(h):
     for data in ["inc:", "inc:zzz", "dec:t1|M", "del:", "del:../..", "addp:", "addp:x9", "add:zzz", "size:t1:M",
-                 "addhat:h1", "garbage", "inc:t1"]:
+                 "addhat:h1", "garbage", "inc:t1", "addp:t1", "addp:t1:S", "addp:t1:ONE SIZE", "addp:h1:XL"]:
         await h.tap(data)
     assert b.get_cart(h.uid) == {}
 
 @pytest.mark.asyncio
 async def test_tap_inc_dec_del_via_handlers(h):
-    await h.tap("addp:t1")
-    await h.tap("inc:t1")
-    assert b.get_cart(h.uid)["t1"]["qty"] == 2
-    await h.tap("dec:t1")
-    assert b.get_cart(h.uid)["t1"]["qty"] == 1
-    await h.tap("del:t1")
+    await h.tap("addp:t1:XL")
+    await h.tap("inc:t1:XL")
+    assert b.get_cart(h.uid)["t1:XL"]["qty"] == 2
+    await h.tap("dec:t1:XL")
+    assert b.get_cart(h.uid)["t1:XL"]["qty"] == 1
+    await h.tap("del:t1:XL")
     assert b.get_cart(h.uid) == {}
     for _ in range(30):
         await h.tap("addp:h1")
@@ -228,13 +237,19 @@ async def test_product_card_sends_photo(h):
         await h.tap(f"add:{pid}")
     photos = [c for c in h.session.calls if isinstance(c, SendPhoto)]
     assert len(photos) == len(b.PRODUCTS)
-    assert all("ONE SIZE" in c.caption for c in photos)
+    for c in photos:
+        if "Шапка" in c.caption:
+            assert "ONE SIZE" in c.caption
+        else:
+            assert "M (48)" in c.caption and "3XL (56)" in c.caption and "76–80" in c.caption
+        buttons = [x.text for row in c.reply_markup.inline_keyboard for x in row]
+        assert (["M", "L", "XL", "2XL", "3XL"] if "Шапка" not in c.caption else ["Добавить в корзину"]) == buttons[:-1]
 
 
 # ---------- оформление ----------
 async def start_checkout(h):
-    await h.tap("addp:t1")
-    await h.tap("addp:t1")
+    await h.tap("addp:t1:XL")
+    await h.tap("addp:t1:XL")
     await h.tap("addp:h1")
     await h.tap("checkout")
 
@@ -246,7 +261,7 @@ async def test_full_checkout_saves_and_notifies_admin(h):
     await h.say("Москва, ул. Ленина, д. 5")
     await h.say("<b>позвонить</b> & не стучать")
     summary = h.session.texts(h.uid)[-1]
-    for part in ["ONE SIZE", "2 шт.", "3000 руб.", "1250 руб.", "Итого: 4250", "Иван Петров",
+    for part in ["ONE SIZE", "XL", "2 шт.", "3000 руб.", "1250 руб.", "Итого: 4250", "Иван Петров",
                  "+79123456789", "Москва, ул. Ленина, д. 5", "&lt;b&gt;позвонить&lt;/b&gt; &amp; не стучать"]:
         assert part in summary, part
     await h.tap("confirm")
@@ -254,9 +269,11 @@ async def test_full_checkout_saves_and_notifies_admin(h):
     assert len(orders) == 1
     o = orders[0]
     assert o["total"] == 4250 and o["name"] == "Иван Петров" and o["phone"] == "+79123456789"
-    assert all(i["size"] == "ONE SIZE" for i in o["items"]) and len(o["items"]) == 2
-    admin = h.session.texts(999)
-    assert len(admin) == 1 and "ONE SIZE" in admin[0] and "&lt;b&gt;" in admin[0] and "Новый заказ #0001" in admin[0]
+    assert sorted(i["size"] for i in o["items"]) == ["ONE SIZE", "XL"] and len(o["items"]) == 2
+    for admin_id in (999, 1545303154):            # оба админа получают заказ
+        admin = h.session.texts(admin_id)
+        assert len(admin) == 1 and "размер: XL" in admin[0] and "&lt;b&gt;" in admin[0] and "Новый заказ #0001" in admin[0]
+    assert o["admin_notified"] is True and sorted(o["notified_to"]) == [999, 1545303154]
     assert b.get_cart(h.uid) == {}
 
 @pytest.mark.asyncio
@@ -307,7 +324,7 @@ async def test_server_side_revalidation_on_confirm(h, monkeypatch):
 async def test_tampered_cart_is_not_submitted_then_sanitized(h):
     await start_checkout(h)
     await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
-    b.CARTS[h.uid]["t1"]["qty"] = 9999
+    b.CARTS[h.uid]["t1:XL"]["qty"] = 9999
     b.CARTS[h.uid]["bad"] = {"id": "zzz", "qty": 1}
     await h.tap("confirm")
     assert b.load_orders() == []                       # итог изменился после показа — заказ не создан
@@ -333,7 +350,7 @@ async def test_cart_changed_after_review_requires_new_confirmation(h):
 # ---------- цены ----------
 def test_prices_come_from_catalog_only():
     b.CARTS.clear()
-    b.CARTS[1] = {"t1": {"id": "t1", "qty": 3, "price": 1, "size": "S"}, "h1": {"id": "h1", "qty": 2, "price": -5}}
+    b.CARTS[1] = {"t1": {"id": "t1", "qty": 3, "price": 1, "size": "XL"}, "h1": {"id": "h1", "qty": 2, "price": -5}}
     assert b.cart_total(b.CARTS[1]) == 3 * 1500 + 2 * 1250
     assert b.cart_total(b.clean_cart(b.CARTS[1])) == 3 * 1500 + 2 * 1250
 
@@ -505,7 +522,7 @@ async def test_bad_admin_id_env_fails_clearly(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_confirm_without_state_is_ignored(h):
-    await h.tap("addp:t1")
+    await h.tap("addp:t1:M")
     await h.tap("confirm")
     assert b.load_orders() == []
 
@@ -577,7 +594,7 @@ async def test_exact_failed_order_is_not_created_and_user_can_retry(h):
     await h.say("нет")                                          # исправили — снова итог, заказ ещё не создан
     assert await current_state(h) == "OrderForm:confirm"
     summary = h.session.texts(h.uid)[-1]
-    assert all(x in summary for x in ["ONE SIZE", "Итого: 4250", "Иван Петров", "+79697226105", "Самовывоз"])
+    assert all(x in summary for x in ["ONE SIZE", "XL", "Итого: 4250", "Иван Петров", "+79697226105", "Самовывоз"])
     assert b.load_orders() == []
     await h.tap("confirm")
     assert len(b.load_orders()) == 1
@@ -593,7 +610,7 @@ async def test_invalid_field_at_confirm_returns_to_that_field_and_keeps_data(h):
     assert await current_state(h) == "OrderForm:comment"        # именно комментарий, а не имя
     data = await h.dp.storage.get_data(key)
     assert data["name"] == "Иван Петров" and data["phone"] == "+79697226105" and data["address"] == "Самовывоз"
-    assert b.get_cart(h.uid)["t1"]["qty"] == 2 and b.get_cart(h.uid)["h1"]["qty"] == 1   # корзина цела
+    assert b.get_cart(h.uid)["t1:XL"]["qty"] == 2 and b.get_cart(h.uid)["h1"]["qty"] == 1   # корзина цела
     await h.say("Оставьте у двери")
     assert await current_state(h) == "OrderForm:confirm"
     assert "Оставьте у двери" in h.session.texts(h.uid)[-1] and "Итого: 4250" in h.session.texts(h.uid)[-1]
@@ -633,7 +650,7 @@ async def test_edit_buttons_change_one_field_and_reshow_summary(h):
 async def test_total_recalculated_from_catalog_after_correction(h):
     from aiogram.fsm.storage.base import StorageKey
     await fill(h)
-    b.CARTS[h.uid]["t1"]["price"] = 1                          # подмена цены в корзине
+    b.CARTS[h.uid]["t1:XL"]["price"] = 1                          # подмена цены в корзине
     await h.dp.storage.update_data(StorageKey(h.bot.id, h.uid, h.uid), {"comment": "мудак"})
     await h.tap("confirm")
     await h.say("нет")
@@ -641,6 +658,81 @@ async def test_total_recalculated_from_catalog_after_correction(h):
     await h.tap("confirm")
     assert b.load_orders()[0]["total"] == 4250
 
+
+# ---------- админы ----------
+def test_second_admin_added_and_deduplicated(monkeypatch):
+    monkeypatch.setattr(b, "ADMIN_ID", 999)
+    assert b.admin_ids() == [999, 1545303154]
+    monkeypatch.setattr(b, "ADMIN_ID", 1545303154)
+    assert b.admin_ids() == [1545303154]
+    monkeypatch.setattr(b, "ADMIN_ID", 0)
+    assert b.admin_ids() == [1545303154]
+
+@pytest.mark.asyncio
+async def test_second_admin_can_use_orders_command_and_strangers_cannot(h):
+    b.add_order({"created_at": "2026-01-01T10:00:00", "user_id": 5, "username": "u", "items": [], "total": 1500,
+                 "name": "Иван Петров", "phone": "+79123456789", "address": "x", "comment": ""})
+    h.uid, h.user, h.chat = 1545303154, User(id=1545303154, is_bot=False, first_name="A"), Chat(id=1545303154, type="private")
+    await h.say("/orders")
+    assert any("Иван" in t for t in h.session.texts(1545303154))
+    h.uid, h.user, h.chat = 4242, User(id=4242, is_bot=False, first_name="X"), Chat(id=4242, type="private")
+    await h.say("/orders")
+    assert h.session.texts(4242) == []
+
+@pytest.mark.asyncio
+async def test_failed_admin_delivery_is_retried_only_for_that_admin(h, monkeypatch):
+    sent, fail = [], {"on": True}
+    async def send(bot, admin, text, order_id):
+        if admin == 1545303154 and fail["on"]:
+            return False
+        sent.append(admin)
+        return True
+    monkeypatch.setattr(b, "_send_to_admin", send)
+    order = b.add_order({"created_at": "2026-01-01T10:00:00", "user_id": 5, "username": "u", "items": [], "total": 1,
+                         "name": "A B", "phone": "1", "address": "x", "comment": "", "admin_notified": False})
+    assert await b.notify_admin(h.bot, order) is False
+    order = b.load_orders()[0]
+    assert order["admin_notified"] is False and order["notified_to"] == [999]
+    fail["on"] = False
+    assert await b.notify_admin(h.bot, order) is True
+    assert sent == [999, 1545303154] and b.load_orders()[0]["admin_notified"] is True
+
+
+# ---------- кроп ----------
+def test_crop_is_a_separate_cart_line_and_hat_cannot_be_cropped():
+    b.CARTS.clear()
+    assert b.add_to_cart(1, "t1", "L") and b.add_to_cart(1, "t1", "L", crop=True) and b.add_to_cart(1, "t1", "L", crop=True)
+    cart = b.get_cart(1)
+    assert cart["t1:L"]["qty"] == 1 and cart["t1:L:c"]["qty"] == 2 and cart["t1:L:c"]["crop"] is True
+    assert "L, кроп x2" in b.render_cart(cart) and "L x1" in b.render_cart(cart)
+    assert b.add_to_cart(1, "h1", crop=True) and "h1:c" not in b.get_cart(1) and b.get_cart(1)["h1"]["crop"] is False
+    assert b.change_qty(1, "t1:L:c", -1) and b.get_cart(1)["t1:L:c"]["qty"] == 1
+    assert b.parse_key("t1:L:x") is None and b.parse_key("h1:c") is None and b.parse_key("t1:L:c:c") is None
+    assert b.clean_cart(cart)["t1:L:c"]["crop"] is True
+
+@pytest.mark.asyncio
+async def test_size_button_asks_crop_then_adds_and_order_records_it(h):
+    await h.tap("size:t1:XL")
+    assert b.get_cart(h.uid) == {}                          # пока только вопрос
+    q = h.session.texts(h.uid)[-1]
+    assert "Кропнуть" in q and "XL" in q
+    await h.tap("addp:t1:XL:c")
+    await h.tap("addp:t1:XL")
+    assert set(b.get_cart(h.uid)) == {"t1:XL:c", "t1:XL"}
+    await h.tap("checkout")
+    await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
+    assert "XL, кроп" in h.session.texts(h.uid)[-1]
+    await h.tap("confirm")
+    o = b.load_orders()[0]
+    assert sorted((i["size"], i["crop"]) for i in o["items"]) == [("XL", False), ("XL, кроп", True)]
+    assert o["total"] == 3000
+    assert "размер: XL, кроп" in h.session.texts(999)[0]
+
+@pytest.mark.asyncio
+async def test_bad_size_callbacks_do_not_crash(h):
+    for data in ["size:", "size:t1", "size:t1:S", "size:h1", "size:h1:ONE SIZE", "size:t1:XL:c", "addp:t1:XL:x"]:
+        await h.tap(data)
+    assert b.get_cart(h.uid) == {}
 
 # --- Регрессия: «ридор шлбха» (заказ с мусорным именем прошёл проверку) ---
 @pytest.mark.parametrize("v", ["ридор шлбха", "Ридор Шлбха"])

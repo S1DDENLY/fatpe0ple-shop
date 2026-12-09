@@ -44,6 +44,17 @@ except ValueError:
 else:
     _ADMIN_ID_INVALID = False
 
+# Дополнительные админы (Telegram ID, не секрет). Основной админ по-прежнему задаётся переменной ADMIN_ID.
+EXTRA_ADMIN_IDS = (1545303154,)
+
+def admin_ids() -> list[int]:
+    """Все админы: ADMIN_ID из окружения плюс дополнительные, без повторов."""
+    ids: list[int] = []
+    for i in (ADMIN_ID, *EXTRA_ADMIN_IDS):
+        if i and i not in ids:
+            ids.append(i)
+    return ids
+
 BASE_DIR = Path(__file__).resolve().parent
 IMAGES_DIR = BASE_DIR / "images"
 # Заказы лежат на Railway Volume, если он подключён (Railway задаёт RAILWAY_VOLUME_MOUNT_PATH),
@@ -62,8 +73,9 @@ class RedactingFormatter(logging.Formatter):
         text = TOKEN_RE.sub("[token]", text)
         if BOT_TOKEN:
             text = text.replace(BOT_TOKEN, "[token]")
-        if ADMIN_ID and len(str(ADMIN_ID)) >= 6:
-            text = text.replace(str(ADMIN_ID), "[admin]")
+        for admin in admin_ids():
+            if len(str(admin)) >= 6:
+                text = text.replace(str(admin), "[admin]")
         return text
 
 _handler = logging.StreamHandler()
@@ -86,7 +98,53 @@ PRODUCTS = {
     "t5": {"name": "Футболка «трудяга»", "price": 1500, "type": "tshirt", "photo": "purple_trudyaga.jpg"},
     "h1": {"name": "Шапка «пацифизм»", "price": 1250, "type": "hat", "photo": "hat.jpg"},
 }
-SIZE_LABEL = "ONE SIZE"
+SIZE_LABEL = "ONE SIZE"  # шапка
+# Размерная сетка футболок: размер -> (ширина, длина), см
+TSHIRT_SIZES = {
+    "M": ("M (48)", "48–50", "67–71"),
+    "L": ("L (50)", "50–52", "70–73"),
+    "XL": ("XL (52)", "52–54", "72–75"),
+    "2XL": ("2XL (54)", "54–56", "74–77"),
+    "3XL": ("3XL (56)", "56–58", "76–80"),
+}
+
+def sizes_for(pid: str) -> list[str]:
+    return list(TSHIRT_SIZES) if PRODUCTS[pid]["type"] == "tshirt" else [SIZE_LABEL]
+
+CROP_MARK = "c"       # суффикс ключа: футболка кроп (укороченная)
+CROP_LABEL = "кроп"
+
+def item_key(pid: str, size: str, crop: bool = False) -> str:
+    """Ключ позиции в корзине: у шапки просто id, у футболки id:размер или id:размер:c (кроп)."""
+    base = pid if size == SIZE_LABEL else f"{pid}:{size}"
+    return f"{base}:{CROP_MARK}" if crop else base
+
+def parse_key(key) -> tuple[str, str, bool] | None:
+    """(id, размер, кроп) для верного ключа корзины, иначе None."""
+    if not isinstance(key, str):
+        return None
+    parts = key.split(":")
+    if not valid_pid(parts[0]) or len(parts) > 3:
+        return None
+    pid = parts[0]
+    if len(parts) == 1:
+        return (pid, SIZE_LABEL, False) if sizes_for(pid) == [SIZE_LABEL] else None
+    size = parts[1]
+    if size not in sizes_for(pid) or size == SIZE_LABEL:
+        return None
+    if len(parts) == 3:
+        return (pid, size, True) if parts[2] == CROP_MARK else None
+    return (pid, size, False)
+
+def size_label(item: dict) -> str:
+    """Размер для показа: «XL» или «XL, кроп»."""
+    return f"{item['size']}, {CROP_LABEL}" if item.get("crop") else item["size"]
+
+def size_chart_text() -> str:
+    rows = ["Размер   Ширина  Длина (см)"]
+    for label, w, l in TSHIRT_SIZES.values():
+        rows.append(f"{label:<9}{w:<8}{l}")
+    return "\n".join(rows)
 MAX_QTY = 20
 MAX_COMMENT = 500
 PID_RE = re.compile(r"^[a-z][0-9]{1,3}$")
@@ -201,32 +259,37 @@ def valid_pid(pid) -> bool:
 def cart_total(cart: dict) -> int:
     return sum(PRODUCTS[i["id"]]["price"] * i["qty"] for i in cart.values())
 
-def add_to_cart(user_id: int, pid: str) -> bool:
-    """Добавляет одну штуку. False, если товар неизвестен или достигнут лимит."""
+def add_to_cart(user_id: int, pid: str, size: str | None = None, crop: bool = False) -> bool:
+    """Добавляет одну штуку. False, если товар или размер неверные, либо достигнут лимит."""
     if not valid_pid(pid):
         return False
+    size = size or (SIZE_LABEL if sizes_for(pid) == [SIZE_LABEL] else None)
+    if size is None or size not in sizes_for(pid):
+        return False
+    crop = bool(crop) and PRODUCTS[pid]["type"] == "tshirt"
+    key = item_key(pid, size, crop)
     cart = get_cart(user_id)
-    item = cart.get(pid)
+    item = cart.get(key)
     if item is None:
-        cart[pid] = {"id": pid, "size": SIZE_LABEL, "qty": 1}
+        cart[key] = {"id": pid, "size": size, "crop": crop, "qty": 1}
         return True
     if item["qty"] >= MAX_QTY:
         return False
     item["qty"] += 1
     return True
 
-def change_qty(user_id: int, pid: str, delta: int) -> bool:
+def change_qty(user_id: int, key: str, delta: int) -> bool:
     """Меняет количество на delta (с учётом лимитов). False, если изменение невозможно."""
     cart = get_cart(user_id)
-    if not valid_pid(pid) or pid not in cart:
+    if parse_key(key) is None or key not in cart:
         return False
-    new_qty = cart[pid]["qty"] + delta
+    new_qty = cart[key]["qty"] + delta
     if new_qty > MAX_QTY:
         return False
     if new_qty <= 0:
-        del cart[pid]
+        del cart[key]
     else:
-        cart[pid]["qty"] = new_qty
+        cart[key]["qty"] = new_qty
     return True
 
 def clean_cart(cart: dict) -> dict:
@@ -238,7 +301,15 @@ def clean_cart(cart: dict) -> dict:
         pid, qty = item.get("id"), item.get("qty")
         if not valid_pid(pid) or not isinstance(qty, int) or isinstance(qty, bool) or qty < 1:
             continue
-        result[pid] = {"id": pid, "size": SIZE_LABEL, "qty": min(qty, MAX_QTY)}
+        size = item.get("size")
+        if size not in sizes_for(pid):
+            if sizes_for(pid) != [SIZE_LABEL]:
+                continue  # у футболки без верного размера позицию не оформляем
+            size = SIZE_LABEL
+        crop = item.get("crop") is True and PRODUCTS[pid]["type"] == "tshirt"
+        key = item_key(pid, size, crop)
+        qty = min(qty + result[key]["qty"], MAX_QTY) if key in result else min(qty, MAX_QTY)
+        result[key] = {"id": pid, "size": size, "crop": crop, "qty": qty}
     return result
 
 def render_cart(cart: dict) -> str:
@@ -247,7 +318,7 @@ def render_cart(cart: dict) -> str:
     lines = ["Корзина", ""]
     for item in cart.values():
         p = PRODUCTS[item["id"]]
-        lines.append(f"{html.escape(p['name'])}, {SIZE_LABEL} x{item['qty']} — {p['price'] * item['qty']} руб.")
+        lines.append(f"{html.escape(p['name'])}, {size_label(item)} x{item['qty']} — {p['price'] * item['qty']} руб.")
     lines += ["", f"Итого: {cart_total(cart)} руб.", "Брелок в подарок — пока не закончатся."]
     return "\n".join(lines)
 
@@ -441,7 +512,7 @@ def validate_order_data(data: dict) -> tuple[dict | None, str | None]:
     return clean, None
 
 def cart_fingerprint(cart: dict) -> str:
-    return ",".join(f"{pid}:{cart[pid]['qty']}" for pid in sorted(cart))
+    return ",".join(f"{key}={cart[key]['qty']}" for key in sorted(cart))
 
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -459,10 +530,14 @@ def catalog_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def product_kb(pid: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Добавить в корзину", callback_data=f"addp:{pid}")],
-        [InlineKeyboardButton(text="Назад в каталог", callback_data="catalog")],
-    ])
+    sizes = sizes_for(pid)
+    if sizes == [SIZE_LABEL]:
+        rows = [[InlineKeyboardButton(text="Добавить в корзину", callback_data=f"addp:{pid}")]]
+    else:
+        buttons = [InlineKeyboardButton(text=sz, callback_data=f"size:{pid}:{sz}") for sz in sizes]
+        rows = [buttons[:3], buttons[3:]]
+    rows.append([InlineKeyboardButton(text="Назад в каталог", callback_data="catalog")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def cart_kb(cart: dict) -> InlineKeyboardMarkup:
     rows = []
@@ -471,6 +546,8 @@ def cart_kb(cart: dict) -> InlineKeyboardMarkup:
         label = p["name"]
         if len(label) > 24:
             label = label[:23] + "…"
+        if item["size"] != SIZE_LABEL:
+            label += f" {size_label(item)}"
         rows.append([
             InlineKeyboardButton(text="−", callback_data=f"dec:{key}"),
             InlineKeyboardButton(text=f"{label} x{item['qty']}", callback_data="noop"),
@@ -497,8 +574,12 @@ async def send_product_photo(bot: Bot, chat_id: int, pid: str) -> None:
     if not photo_path.is_file():
         await bot.send_message(chat_id, f"Не найдена фотография: {product['photo']}")
         return
-    caption = f"{product['name']}\n\nЦена: {product['price']} руб.\nРазмер: {SIZE_LABEL}"
-    await bot.send_photo(chat_id, FSInputFile(photo_path), caption=html.escape(caption), reply_markup=product_kb(pid))
+    if sizes_for(pid) == [SIZE_LABEL]:
+        caption = html.escape(f"{product['name']}\n\nЦена: {product['price']} руб.\nРазмер: {SIZE_LABEL}")
+    else:
+        caption = (html.escape(f"{product['name']}\n\nЦена: {product['price']} руб.\nВыбери размер:") +
+                   f"\n<pre>{html.escape(size_chart_text())}</pre>")
+    await bot.send_photo(chat_id, FSInputFile(photo_path), caption=caption, reply_markup=product_kb(pid))
 
 async def answer_cb(cb: CallbackQuery, text: str, **kwargs) -> None:
     """Отвечает пользователю в личку, даже если исходное сообщение недоступно."""
@@ -580,18 +661,40 @@ async def show_product(cb: CallbackQuery):
     await send_product_photo(cb.bot, cb.from_user.id, pid)
     await cb.answer()
 
+@router.callback_query(F.data.startswith("size:"))
+async def choose_crop(cb: CallbackQuery):
+    """После выбора размера футболки спрашиваем: кроп или обычная."""
+    key = cb.data.split(":", 1)[1]
+    parsed = parse_key(key)
+    if parsed is None or parsed[1] == SIZE_LABEL or parsed[2]:
+        await cb.answer("Товар или размер не найден. Открой карточку товара ещё раз.", show_alert=True)
+        return
+    pid, size, _ = parsed
+    await answer_cb(
+        cb,
+        f"{html.escape(PRODUCTS[pid]['name'])}, размер {size}.\nКропнуть футболку (сделать укороченной) или оставить обычной?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Кропнуть", callback_data=f"addp:{pid}:{size}:{CROP_MARK}"),
+             InlineKeyboardButton(text="Обычная", callback_data=f"addp:{pid}:{size}")],
+            [InlineKeyboardButton(text="Назад в каталог", callback_data="catalog")],
+        ]),
+    )
+    await cb.answer()
+
 @router.callback_query(F.data.startswith("addp:"))
 async def add_product(cb: CallbackQuery):
-    pid = cb.data.split(":", 1)[1]
-    if not valid_pid(pid):
-        await cb.answer("Товар не найден", show_alert=True)
+    key = cb.data.split(":", 1)[1]
+    parsed = parse_key(key)
+    if parsed is None:
+        await cb.answer("Товар или размер не найден. Открой карточку товара ещё раз.", show_alert=True)
         return
-    if not add_to_cart(cb.from_user.id, pid):
+    pid, size, crop = parsed
+    if not add_to_cart(cb.from_user.id, pid, size, crop):
         await cb.answer(f"Максимум {MAX_QTY} шт. одного товара", show_alert=True)
         return
     cart = get_cart(cb.from_user.id)
     await answer_cb(cb, 
-        f"{html.escape(PRODUCTS[pid]['name'])}, {SIZE_LABEL} — добавлено.\n\n{render_cart(cart)}",
+        f"{html.escape(PRODUCTS[pid]['name'])}, {size_label({'size': size, 'crop': crop})} — добавлено.\n\n{render_cart(cart)}",
         reply_markup=cart_kb(cart),
     )
     await cb.answer("Добавлено")
@@ -630,7 +733,7 @@ async def cart_dec(cb: CallbackQuery):
 async def cart_del(cb: CallbackQuery):
     cart = get_cart(cb.from_user.id)
     pid = cb.data.split(":", 1)[1]
-    if not valid_pid(pid) or pid not in cart:
+    if parse_key(pid) is None or pid not in cart:
         await cb.answer("Этой позиции уже нет в корзине", show_alert=True)
         return
     del cart[pid]
@@ -786,7 +889,7 @@ def format_order(lines: list[str], total: int, data: dict) -> str:
 def build_order_text(data: dict, cart: dict) -> str:
     """Текст заказа из корзины. Цены берутся только из каталога."""
     lines = [
-        f"{html.escape(PRODUCTS[i['id']]['name'])}, размер: {SIZE_LABEL}, {i['qty']} шт. — "
+        f"{html.escape(PRODUCTS[i['id']]['name'])}, размер: {size_label(i)}, {i['qty']} шт. — "
         f"{PRODUCTS[i['id']]['price'] * i['qty']} руб."
         for i in cart.values()
     ]
@@ -799,41 +902,52 @@ def build_saved_order_text(order: dict) -> str:
     ]
     return format_order(lines, order["total"], order)
 
-async def notify_admin(bot: Bot, order: dict) -> bool:
-    """Отправляет заказ админу с повторами. Заказ помечается доставленным только после успеха."""
-    if not ADMIN_ID:
-        return False
-    text = (f"Новый заказ #{order['id']}\n\n{build_saved_order_text(order)}\n\n"
-            f"@{html.escape(order.get('username') or '—')}, ID {order['user_id']}")
+async def _send_to_admin(bot: Bot, admin: int, text: str, order_id) -> bool:
+    """Отправляет текст одному админу с повторами. True только при успешной доставке."""
     for attempt, delay in enumerate((0, *ADMIN_RETRY_DELAYS)):
         if delay:
             await asyncio.sleep(delay)
         try:
-            await bot.send_message(ADMIN_ID, text)
+            await bot.send_message(admin, text)
         except TelegramRetryAfter as e:
             await asyncio.sleep(min(e.retry_after, 30))
         except TelegramForbiddenError:
-            log.error("Админ не получает сообщения: нужно открыть бота и нажать /start. Заказ #%s сохранён.", order["id"])
+            log.error("Админ не получает сообщения: нужно открыть бота и нажать /start. Заказ #%s сохранён.", order_id)
             return False
         except (TelegramNetworkError, asyncio.TimeoutError):
-            log.warning("Сеть недоступна при отправке заказа #%s админу (попытка %s)", order["id"], attempt + 1)
+            log.warning("Сеть недоступна при отправке заказа #%s админу (попытка %s)", order_id, attempt + 1)
         except TelegramAPIError as e:
-            log.error("Telegram отклонил уведомление о заказе #%s: %s", order["id"], type(e).__name__)
+            log.error("Telegram отклонил уведомление о заказе #%s: %s", order_id, type(e).__name__)
             return False
         else:
-            try:
-                update_order(order["id"], admin_notified=True)
-            except StorageError:
-                log.exception("Не удалось пометить заказ #%s как доставленный админу", order["id"])
             return True
-    log.error("Заказ #%s сохранён, но админу не доставлен; повторю позже", order["id"])
+    log.error("Заказ #%s сохранён, но админу не доставлен; повторю позже", order_id)
     return False
+
+async def notify_admin(bot: Bot, order: dict) -> bool:
+    """Отправляет заказ всем админам. Каждому — один раз: уже получившие запоминаются в notified_to.
+    Заказ помечается доставленным, только когда его получили все."""
+    admins = admin_ids()
+    if not admins:
+        return False
+    text = (f"Новый заказ #{order['id']}\n\n{build_saved_order_text(order)}\n\n"
+            f"@{html.escape(order.get('username') or '—')}, ID {order['user_id']}")
+    done = [a for a in order.get("notified_to", []) if a in admins]
+    for admin in admins:
+        if admin not in done and await _send_to_admin(bot, admin, text, order["id"]):
+            done.append(admin)
+    all_done = len(done) == len(admins)
+    try:
+        update_order(order["id"], notified_to=done, admin_notified=all_done)
+    except StorageError:
+        log.exception("Не удалось пометить заказ #%s как доставленный админу", order["id"])
+    return all_done
 
 async def retry_pending_notifications(bot: Bot) -> None:
     """Раз в минуту досылает админу заказы, которые не удалось доставить (в том числе после рестарта)."""
     while True:
         try:
-            if ADMIN_ID:
+            if admin_ids():
                 for order in load_orders():
                     if order.get("admin_notified") is False:
                         await notify_admin(bot, order)
@@ -884,22 +998,22 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
                 "user_id": uid,
                 "username": cb.from_user.username,
                 "items": [
-                    {"id": i["id"], "name": PRODUCTS[i["id"]]["name"], "size": SIZE_LABEL,
+                    {"id": i["id"], "name": PRODUCTS[i["id"]]["name"], "size": size_label(i), "crop": i["crop"],
                      "qty": i["qty"], "price": PRODUCTS[i["id"]]["price"]}
                     for i in cart.values()
                 ],
                 "total": cart_total(cart),
                 **clean,
                 "gift": "брелок",
-                **({"admin_notified": False} if ADMIN_ID else {}),
+                **({"admin_notified": False} if admin_ids() else {}),
             })
         except StorageError:
             log.exception("Не удалось сохранить заказ")
             await cb.answer("Не удалось сохранить заказ", show_alert=True)
             await answer_cb(cb, "Не получилось сохранить заказ. Корзина осталась на месте — попробуй подтвердить ещё раз через минуту.")
-            if ADMIN_ID:
+            for admin in admin_ids():
                 try:
-                    await cb.bot.send_message(ADMIN_ID, "Внимание: бот не смог сохранить заказ (ошибка хранилища). Проверь логи.")
+                    await cb.bot.send_message(admin, "Внимание: бот не смог сохранить заказ (ошибка хранилища). Проверь логи.")
                 except TelegramAPIError:
                     pass
             return
@@ -920,7 +1034,7 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
         PROCESSING.discard(uid)
 
 def is_admin(message: Message) -> bool:
-    return bool(ADMIN_ID) and message.from_user is not None and message.from_user.id == ADMIN_ID \
+    return message.from_user is not None and message.from_user.id in admin_ids() \
         and message.chat.type == "private"
 
 @router.message(Command("orders"))
