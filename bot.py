@@ -98,6 +98,11 @@ PRODUCTS = {
     "t5": {"name": "Футболка «трудяга»", "price": 1500, "type": "tshirt", "photo": "purple_trudyaga.jpg"},
     "h1": {"name": "Шапка «пацифизм»", "price": 1250, "type": "hat", "photo": "hat.jpg"},
 }
+# Объявления на Авито (если у товара нет объявления — только через Ozon)
+AVITO_LINKS = {
+    "t1": "https://www.avito.ru/sankt-peterburg/odezhda_obuv_aksessuary/futbolka_fk_trudyagi_8309633563",
+    "h1": "https://www.avito.ru/sankt-peterburg/sport_i_otdyh/shapka_pravilnoe_pitanie_8496695082",
+}
 SIZE_LABEL = "ONE SIZE"  # шапка
 # Размерная сетка футболок: размер -> (ширина, длина), см
 TSHIRT_SIZES = {
@@ -747,6 +752,40 @@ async def cart_clear(cb: CallbackQuery):
     await cb.answer("Готово")
 
 @router.callback_query(F.data == "checkout")
+async def checkout_choose(cb: CallbackQuery):
+    CARTS[cb.from_user.id] = clean_cart(get_cart(cb.from_user.id))
+    if not get_cart(cb.from_user.id):
+        await cb.answer("Корзина пуста", show_alert=True)
+        return
+    await cb.answer()
+    await answer_cb(cb, "Как оформим заказ?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Через Ozon (оплата переводом на карту)", callback_data="pay_ozon")],
+        [InlineKeyboardButton(text="Через Авито", callback_data="pay_avito")],
+        [InlineKeyboardButton(text="Назад в корзину", callback_data="cart")],
+    ]))
+
+@router.callback_query(F.data == "pay_avito")
+async def checkout_avito(cb: CallbackQuery):
+    cart = get_cart(cb.from_user.id)
+    seen, rows, missing = set(), [], []
+    for item in cart.values():
+        pid = item["id"]
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if pid in AVITO_LINKS:
+            rows.append([InlineKeyboardButton(text=f"Авито: {PRODUCTS[pid]['name']}", url=AVITO_LINKS[pid])])
+        else:
+            missing.append(PRODUCTS[pid]["name"])
+    text = "Оформите заказ на Авито по ссылкам ниже."
+    if missing:
+        text += "\n\nДля этих товаров объявления на Авито нет, их можно заказать через Ozon:\n" + "\n".join(missing)
+        rows.append([InlineKeyboardButton(text="Оформить через Ozon", callback_data="pay_ozon")])
+    rows.append([InlineKeyboardButton(text="Назад", callback_data="checkout")])
+    await cb.answer()
+    await answer_cb(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+@router.callback_query(F.data == "pay_ozon")
 async def checkout(cb: CallbackQuery, state: FSMContext):
     CARTS[cb.from_user.id] = clean_cart(get_cart(cb.from_user.id))
     if not get_cart(cb.from_user.id):

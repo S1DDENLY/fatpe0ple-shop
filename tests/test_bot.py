@@ -251,7 +251,7 @@ async def start_checkout(h):
     await h.tap("addp:t1:XL")
     await h.tap("addp:t1:XL")
     await h.tap("addp:h1")
-    await h.tap("checkout")
+    await h.tap("pay_ozon")
 
 @pytest.mark.asyncio
 async def test_full_checkout_saves_and_notifies_admin(h):
@@ -719,7 +719,7 @@ async def test_size_button_asks_crop_then_adds_and_order_records_it(h):
     await h.tap("addp:t1:XL:c")
     await h.tap("addp:t1:XL")
     assert set(b.get_cart(h.uid)) == {"t1:XL:c", "t1:XL"}
-    await h.tap("checkout")
+    await h.tap("pay_ozon")
     await h.say("Иван Петров"); await h.say("+79123456789"); await h.say("Самовывоз"); await h.say("нет")
     assert "XL, кроп" in h.session.texts(h.uid)[-1]
     await h.tap("confirm")
