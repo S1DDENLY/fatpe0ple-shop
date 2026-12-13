@@ -324,7 +324,7 @@ def render_cart(cart: dict) -> str:
     for item in cart.values():
         p = PRODUCTS[item["id"]]
         lines.append(f"{html.escape(p['name'])}, {size_label(item)} x{item['qty']} — {p['price'] * item['qty']} руб.")
-    lines += ["", f"Итого: {cart_total(cart)} руб.", "Брелок в подарок — пока не закончатся."]
+    lines += ["", f"Итого: {cart_total(cart)} руб."]
     return "\n".join(lines)
 
 # ---------- Проверка данных заказа ----------
@@ -611,8 +611,7 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "ЖИРНЫЕ ЛЮДИ\nКОЛЛЕКЦИЯ «КОНЕЦ»\n\n"
-        "Футболки — 1500 руб.\nШапка «пацифизм» — 1250 руб.\n\n"
-        "К каждому заказу полагается брелок, пока они не закончатся.",
+        "Футболки — 1500 руб.\nШапка «пацифизм» — 1250 руб.",
         reply_markup=main_menu_kb(),
     )
 
@@ -649,8 +648,7 @@ async def show_delivery(cb: CallbackQuery):
         "Доставка и оплата\n\nДоставка по России — Ozon Доставкой, в пункт выдачи заказов (ПВЗ) Ozon.\n"
         "Самовывоз — укажи в комментарии к заказу.\n"
         "Оплата после подтверждения заказа, переводом на карту 2204 2402 1876 0629.\n"
-        "Сроки: 1–3 дня на сборку плюс время доставки.\n\n"
-        "Брелок в подарок — пока не закончатся.",
+        "Сроки: 1–3 дня на сборку плюс время доставки.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="В каталог", callback_data="catalog")]
         ]),
@@ -919,7 +917,7 @@ ADMIN_RETRY_DELAYS = (1, 3, 10)
 def format_order(lines: list[str], total: int, data: dict) -> str:
     return "\n".join([
         "Заказ", "", *lines,
-        "", f"Итого: {total} руб.", "Брелок в подарок", "",
+        "", f"Итого: {total} руб.", "",
         f"Имя: {html.escape(str(data.get('name', '')))}",
         f"Телефон: {html.escape(str(data.get('phone', '')))}",
         f"Адрес: {html.escape(str(data.get('address', '')))}",
@@ -1044,7 +1042,6 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
                 ],
                 "total": cart_total(cart),
                 **clean,
-                "gift": "брелок",
                 **({"admin_notified": False} if admin_ids() else {}),
             })
         except StorageError:
@@ -1065,7 +1062,7 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
             pass
         await answer_cb(
             cb,
-            f"Заказ #{order['id']} принят.\n\nНапишем сюда для подтверждения. Оплата переводом на карту 2204 2402 1876 0629. Брелок зарезервирован.\nСпасибо.",
+            f"Заказ #{order['id']} принят.\n\nНапишем сюда для подтверждения. Оплата переводом на карту 2204 2402 1876 0629.\nСпасибо.",
             reply_markup=main_menu_kb(),
         )
         await cb.answer("Заказ оформлен")
