@@ -152,18 +152,18 @@ def test_comment():
 
 # ---------- размеры ----------
 def test_tshirt_sizes_and_hat_one_size():
-    assert list(b.TSHIRT_SIZES) == ["M", "L", "XL", "2XL", "3XL"]
+    assert list(b.TSHIRT_SIZES) == ["S", "M", "L", "XL", "2XL"]
     for pid, p in b.PRODUCTS.items():
         assert b.sizes_for(pid) == (list(b.TSHIRT_SIZES) if p["type"] == "tshirt" else ["ONE SIZE"])
     chart = b.size_chart_text()
-    for row in ("M (48)", "48–50", "67–71", "3XL (56)", "56–58", "76–80", "XL (52)", "72–75"):
+    for row in ("S (48)", "48–50", "67–71", "2XL (56)", "56–58", "76–80", "XL (54)", "74–77"):
         assert row in chart
 
 def test_tshirt_requires_size_hat_does_not():
     b.CARTS.clear()
     assert not b.add_to_cart(1, "t1")            # футболка без размера
     assert not b.add_to_cart(1, "t1", "ONE SIZE")
-    assert not b.add_to_cart(1, "t1", "S")
+    assert not b.add_to_cart(1, "t1", "3XL")
     assert not b.add_to_cart(1, "h1", "XL")
     assert b.add_to_cart(1, "t1", "XL") and b.add_to_cart(1, "t1", "M") and b.add_to_cart(1, "h1")
     assert set(b.get_cart(1)) == {"t1:XL", "t1:M", "h1"}
@@ -194,7 +194,7 @@ def test_invalid_pids_and_clean():
     assert b.get_cart(1) == {}
     dirty = {"a": {"id": "t1", "qty": -3, "size": "M"}, "b": {"id": "nope", "qty": 2}, "c": {"id": "t2", "qty": 500, "size": "XL"},
              "d": {"id": "h1", "qty": True}, "e": "x", "f": {"id": "t3", "qty": 2, "size": "2XL"},
-             "g": {"id": "t4", "qty": 1, "size": "S"}, "h": {"id": "t4", "qty": 1}, "i": {"id": "h1", "qty": 2, "size": "XL"}}
+             "g": {"id": "t4", "qty": 1, "size": "3XL"}, "h": {"id": "t4", "qty": 1}, "i": {"id": "h1", "qty": 2, "size": "XL"}}
     assert b.clean_cart(dirty) == {"t2:XL": {"id": "t2", "size": "XL", "crop": False, "qty": 20},
                                    "t3:2XL": {"id": "t3", "size": "2XL", "crop": False, "qty": 2},
                                    "h1": {"id": "h1", "size": "ONE SIZE", "crop": False, "qty": 2}}
@@ -202,7 +202,7 @@ def test_invalid_pids_and_clean():
 @pytest.mark.asyncio
 async def test_bad_callbacks_do_not_crash(h):
     for data in ["inc:", "inc:zzz", "dec:t1|M", "del:", "del:../..", "addp:", "addp:x9", "add:zzz", "size:t1:M",
-                 "addhat:h1", "garbage", "inc:t1", "addp:t1", "addp:t1:S", "addp:t1:ONE SIZE", "addp:h1:XL"]:
+                 "addhat:h1", "garbage", "inc:t1", "addp:t1", "addp:t1:3XL", "addp:t1:ONE SIZE", "addp:h1:XL"]:
         await h.tap(data)
     assert b.get_cart(h.uid) == {}
 
@@ -241,9 +241,9 @@ async def test_product_card_sends_photo(h):
         if "Шапка" in c.caption:
             assert "ONE SIZE" in c.caption
         else:
-            assert "M (48)" in c.caption and "3XL (56)" in c.caption and "76–80" in c.caption
+            assert "S (48)" in c.caption and "2XL (56)" in c.caption and "76–80" in c.caption
         buttons = [x.text for row in c.reply_markup.inline_keyboard for x in row]
-        assert (["M", "L", "XL", "2XL", "3XL"] if "Шапка" not in c.caption else ["Добавить в корзину"]) == buttons[:-1]
+        assert (["S", "M", "L", "XL", "2XL"] if "Шапка" not in c.caption else ["Добавить в корзину"]) == buttons[:-1]
 
 
 # ---------- оформление ----------
@@ -730,7 +730,7 @@ async def test_size_button_asks_crop_then_adds_and_order_records_it(h):
 
 @pytest.mark.asyncio
 async def test_bad_size_callbacks_do_not_crash(h):
-    for data in ["size:", "size:t1", "size:t1:S", "size:h1", "size:h1:ONE SIZE", "size:t1:XL:c", "addp:t1:XL:x"]:
+    for data in ["size:", "size:t1", "size:t1:3XL", "size:h1", "size:h1:ONE SIZE", "size:t1:XL:c", "addp:t1:XL:x"]:
         await h.tap(data)
     assert b.get_cart(h.uid) == {}
 
