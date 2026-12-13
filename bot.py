@@ -648,7 +648,7 @@ async def show_delivery(cb: CallbackQuery):
     await answer_cb(cb, 
         "Доставка и оплата\n\nДоставка по России — Ozon Доставкой, в пункт выдачи заказов (ПВЗ) Ozon.\n"
         "Самовывоз — укажи в комментарии к заказу.\n"
-        "Оплата после подтверждения заказа, переводом на карту по номеру +7 911 174-67-74 — СТРОГО Озон Банк.\n"
+        "Оплата после подтверждения заказа, переводом на карту 2204 2402 1876 0629.\n"
         "Сроки: 1–3 дня на сборку плюс время доставки.\n\n"
         "Брелок в подарок — пока не закончатся.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -759,7 +759,7 @@ async def checkout_choose(cb: CallbackQuery):
         return
     await cb.answer()
     await answer_cb(cb, "Как оформим заказ?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Через Ozon (оплата на Озон Банк)", callback_data="pay_ozon")],
+        [InlineKeyboardButton(text="Через Ozon (оплата переводом на карту)", callback_data="pay_ozon")],
         [InlineKeyboardButton(text="Через Авито", callback_data="pay_avito")],
         [InlineKeyboardButton(text="Назад в корзину", callback_data="cart")],
     ]))
@@ -1065,7 +1065,7 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
             pass
         await answer_cb(
             cb,
-            f"Заказ #{order['id']} принят.\n\nНапишем сюда для подтверждения. Оплата переводом по номеру +7 911 174-67-74 — СТРОГО Озон Банк. Брелок зарезервирован.\nСпасибо.",
+            f"Заказ #{order['id']} принят.\n\nНапишем сюда для подтверждения. Оплата переводом на карту 2204 2402 1876 0629. Брелок зарезервирован.\nСпасибо.",
             reply_markup=main_menu_kb(),
         )
         await cb.answer("Заказ оформлен")
